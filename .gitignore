@@ -1,0 +1,5 @@
+build/
+*.bdb
+*.glb
+.bag_response.json
+.DS_Store
