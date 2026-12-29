@@ -1,3 +1,4 @@
+#include "bdb_crystal_loader.hpp"
 #include "conformal_uv_bdb.hpp"
 #include "ddg_sculptor.hpp"
 #include <cassert>
@@ -8,6 +9,16 @@
 using namespace bwgf::modeler;
 
 int main(int argc, char** argv) {
+    if (argc >= 3 && std::string_view(argv[1]) == "--import-bdb") {
+        auto m = bwgf::modeler::BdbManifoldImporter::load_bdb_file(argv[2]);
+        std::cout << "[BWGF3DModelingTool] Imported BDB1 Manifold: " << argv[2]
+                  << " | Vertices=" << m.vertices.size()
+                  << " | Faces=" << m.faces.size()
+                  << " | BBox=[" << m.bbox_min[0] << "," << m.bbox_min[1] << "," << m.bbox_min[2]
+                  << "]..[" << m.bbox_max[0] << "," << m.bbox_max[1] << "," << m.bbox_max[2] << "]\n";
+        return 0;
+    }
+
     // 1. Initialize base octahedron sculpt mesh
     SculptMesh mesh{
         .vertices = {

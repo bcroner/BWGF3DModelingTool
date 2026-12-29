@@ -32,6 +32,10 @@ if(NOT TARGET bwgf_imgui_lib)
     FetchContent_Declare(imgui GIT_REPOSITORY "${_IMGUI_URL}" GIT_TAG v1.91.5-docking)
     FetchContent_Declare(imguizmo GIT_REPOSITORY "${_IMGUIZMO_URL}" GIT_TAG master)
     FetchContent_MakeAvailable(imgui imguizmo)
+    if(TARGET imguizmo)
+        target_include_directories(imguizmo PUBLIC "${imgui_SOURCE_DIR}")
+    endif()
+    file(GLOB IMGUIZMO_CPP "${imguizmo_SOURCE_DIR}/ImGuizmo.cpp" "${imguizmo_SOURCE_DIR}/src/ImGuizmo.cpp")
 
     add_library(bwgf_imgui_lib STATIC
         ${imgui_SOURCE_DIR}/imgui.cpp
@@ -40,12 +44,13 @@ if(NOT TARGET bwgf_imgui_lib)
         ${imgui_SOURCE_DIR}/imgui_widgets.cpp
         ${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
         ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp
-        ${imguizmo_SOURCE_DIR}/ImGuizmo.cpp
+        ${IMGUIZMO_CPP}
     )
     target_include_directories(bwgf_imgui_lib PUBLIC
         ${imgui_SOURCE_DIR}
         ${imgui_SOURCE_DIR}/backends
         ${imguizmo_SOURCE_DIR}
+        ${imguizmo_SOURCE_DIR}/src
     )
     target_link_libraries(bwgf_imgui_lib PUBLIC glfw OpenGL::GL)
     if(APPLE)
@@ -70,3 +75,5 @@ if(CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME)
     target_link_libraries(test_mesh PRIVATE bwgf_model_core)
     add_test(NAME HalfEdgeManifoldTest COMMAND test_mesh)
 endif()
+
+target_include_directories(bwgf_modeler PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/modeler")
