@@ -80,7 +80,9 @@ struct App {
             Reset(std::move(m), note);
             // GLB skeletons and animation are not kept, so never default to overwriting the original.
             const bool glb = LowerExtension(file) == "glb";
-            const std::string save_as = glb ? file.substr(0, file.size() - 4) + "_edited.glb" : file;
+            const std::string stem = glb ? file.substr(0, file.size() - 4) : file;
+            const bool ours = stem.size() >= 7 && stem.compare(stem.size() - 7, 7, "_edited") == 0;
+            const std::string save_as = glb && !ours ? stem + "_edited.glb" : file;
             std::snprintf(path, sizeof path, "%s", save_as.c_str());
         } else status = "Could not open: " + error;
     }
