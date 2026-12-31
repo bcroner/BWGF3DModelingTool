@@ -1,5 +1,6 @@
 #pragma once
 // Minimal JSON reader for glTF headers and bag-server replies.
+#include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <stdexcept>
@@ -42,6 +43,33 @@ public:
         }
         return static_cast<size_t>(number);
     }
+
+    std::string Dump() const {
+        switch (type) {
+            case Type::Null: return "null";
+            case Type::Bool: return number != 0.0 ? "true" : "false";
+            case Type::String: return Quote(string);
+            case Type::Number: {
+                char buf[40];
+                std::snprintf(buf, sizeof buf, "%.17g", number);
+                for (char* c = buf; *c; ++c) if (*c == ',') *c = '.';  // some locales
+                return buf;
+            }
+            case Type::Array: {
+                std::string s = "[";
+                for (size_t i = 0; i < items.size(); ++i) s += (i ? "," : "") + items[i].Dump();
+                return s + "]";
+            }
+            case Type::Object: {
+                std::string s = "{";
+                for (const auto& [k, v] : members) s += (s.size() > 1 ? "," : "") + Quote(k) + ":" + v.Dump();
+                return s + "}";
+            }
+        }
+        return "null";
+    }
+
+    static Json Number(double n) { Json j; j.type = Type::Number; j.number = n; return j; }
 
     static std::string Quote(const std::string& s) {
         static const char* hex = "0123456789abcdef";

@@ -1,4 +1,5 @@
 #pragma once
+#include "bwgf/material.hpp"
 #include <glm/glm.hpp>
 #include <algorithm>
 #include <array>
@@ -34,6 +35,7 @@ struct HalfEdge {
 struct Face {
     int32_t half_edge{-1};
     glm::vec3 normal{0.0f, 1.0f, 0.0f};
+    int32_t material{-1};       // index into HalfEdgeMesh::materials, or -1
 };
 
 // Triangulated buffers: one render vertex per distinct (vertex, uv, shading normal).
@@ -42,7 +44,7 @@ struct RenderBuffers {
     std::vector<glm::vec3> normals;
     std::vector<glm::vec2> uvs;
     std::vector<uint32_t> indices;
-    std::vector<int32_t> source_vertex;
+    std::vector<int32_t> triangle_material;
 };
 
 class HalfEdgeMesh {
@@ -50,8 +52,17 @@ public:
     std::vector<Vertex> vertices;
     std::vector<HalfEdge> half_edges;
     std::vector<Face> faces;
+    MaterialSetPtr materials;   // null when the mesh has none
+
+    bool HasTextures() const { return materials && materials->HasTextures(); }
+
+    void RemoveMaterials() {
+        materials.reset();
+        for (auto& f : faces) f.material = -1;
+    }
 
     void Clear() {
+        materials.reset();
         vertices.clear();
         half_edges.clear();
         faces.clear();
@@ -68,7 +79,7 @@ public:
     }
 
     // Returns the new face index, or -1 if the loop is degenerate or out of range.
-    int32_t AddPolygonFace(const std::vector<int32_t>& loop, const std::vector<glm::vec2>& uvs = {}) {
+    int32_t AddPolygonFace(const std::vector<int32_t>& loop, const std::vector<glm::vec2>& uvs = {}, int32_t material = -1) {
         const int32_t n = static_cast<int32_t>(loop.size());
         if (n < 3) return -1;
         for (int32_t v : loop) {
@@ -82,6 +93,7 @@ public:
         const int32_t base = static_cast<int32_t>(half_edges.size());
         Face face;
         face.half_edge = base;
+        face.material = material;
         faces.push_back(face);
         for (int32_t i = 0; i < n; ++i) {
             HalfEdge he;
@@ -309,6 +321,7 @@ public:
         const auto normals = CornerNormals();
         std::vector<std::vector<uint32_t>> made(vertices.size());
         for (const auto& tri : TriangleCorners()) {
+            rb.triangle_material.push_back(faces[half_edges[tri[0]].face].material);
             for (int32_t h : tri) {
                 const int32_t v = Origin(h);
                 uint32_t idx = UINT32_MAX;
@@ -318,7 +331,6 @@ public:
                     rb.positions.push_back(vertices[v].position);
                     rb.normals.push_back(normals[h]);
                     rb.uvs.push_back(half_edges[h].uv);
-                    rb.source_vertex.push_back(v);
                     made[v].push_back(idx);
                 }
                 rb.indices.push_back(idx);
@@ -342,7 +354,7 @@ public:
             auto uv = GetFaceUVs(f);
             std::reverse(loop.begin(), loop.end());
             std::reverse(uv.begin(), uv.end());
-            out.AddPolygonFace(loop, uv);
+            out.AddPolygonFace(loop, uv, faces[f].material);
         }
         out.Finalize();
         *this = std::move(out);
@@ -350,6 +362,7 @@ public:
 
     void CopyVerticesFrom(const HalfEdgeMesh& src) {
         vertices = src.vertices;
+        materials = src.materials;
         for (auto& v : vertices) v.half_edge = -1;
     }
 
@@ -358,7 +371,7 @@ public:
         HalfEdgeMesh out;
         out.CopyVerticesFrom(*this);
         for (int32_t f = 0; f < static_cast<int32_t>(faces.size()); ++f) {
-            if (f != face) out.AddPolygonFace(GetFaceVertices(f), GetFaceUVs(f));
+            if (f != face) out.AddPolygonFace(GetFaceVertices(f), GetFaceUVs(f), faces[f].material);
         }
         out.RemoveUnusedVertices();
         out.Finalize();
@@ -388,6 +401,7 @@ public:
         };
         std::unordered_map<std::array<uint32_t, 3>, int32_t, Hash> seen;
         HalfEdgeMesh out;
+        out.materials = materials;
         std::vector<int32_t> remap(vertices.size());
         for (size_t i = 0; i < vertices.size(); ++i) {
             const glm::vec3 p = vertices[i].position + glm::vec3(0.0f); // -0 -> +0
@@ -402,7 +416,7 @@ public:
         for (int32_t f = 0; f < static_cast<int32_t>(faces.size()); ++f) {
             auto loop = GetFaceVertices(f);
             for (auto& v : loop) v = remap[v];
-            out.AddPolygonFace(loop, GetFaceUVs(f));
+            out.AddPolygonFace(loop, GetFaceUVs(f), faces[f].material);
         }
         out.Finalize();
         *this = std::move(out);

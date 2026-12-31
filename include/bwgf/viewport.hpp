@@ -7,6 +7,10 @@
 
 namespace bwgf {
 
+// Decodes image files into OpenGL textures; provided by the application (see src/texture_loader.cpp).
+struct DecodedImage { int width = 0, height = 0; std::vector<uint8_t> rgba; };
+DecodedImage DecodeImage(const std::vector<uint8_t>& file);
+
 enum class ShadeMode { Smooth = 0, Flat, MeanCurvature, GaussianCurvature };
 
 // Triangles and edges prepared once per change to the mesh, then drawn every frame.
@@ -16,13 +20,24 @@ public:
         tri_pos_.clear();
         tri_normal_.clear();
         tri_color_.clear();
+        tri_uv_.clear();
         lines_.clear();
+        batches_.clear();
         std::vector<glm::vec3> color;
         if (mode == ShadeMode::MeanCurvature || mode == ShadeMode::GaussianCurvature) color = CurvatureColors(m, mode);
+        const bool shaded = color.empty();
+        if (m.materials != materials_) LoadMaterials(m.materials);
         const auto normals = m.CornerNormals();
-        for (const auto& c : m.TriangleCorners()) {
+        auto corners = m.TriangleCorners();
+        auto material = [&](const std::array<int32_t, 3>& c) { return m.faces[m.half_edges[c[0]].face].material; };
+        std::stable_sort(corners.begin(), corners.end(), [&](const auto& a, const auto& b) { return material(a) < material(b); });
+        for (const auto& c : corners) {
+            const int32_t mat = shaded ? material(c) : -1;
+            if (batches_.empty() || batches_.back().material != mat) batches_.push_back({mat, static_cast<GLint>(tri_pos_.size()), 0});
+            batches_.back().count += 3;
             for (int32_t h : c) {
                 const int32_t v = m.Origin(h);
+                tri_uv_.push_back(m.half_edges[h].uv);
                 tri_pos_.push_back(m.vertices[v].position);
                 tri_normal_.push_back(mode == ShadeMode::Flat ? m.faces[m.half_edges[h].face].normal : normals[h]);
                 tri_color_.push_back(color.empty() ? glm::vec3(0.62f, 0.67f, 0.75f) : color[v]);
@@ -35,7 +50,7 @@ public:
         }
     }
 
-    void Draw(bool wireframe) const {
+    void Draw(bool wireframe, bool textured) const {
         if (tri_pos_.empty()) return;
         glEnable(GL_LIGHTING);
         glEnable(GL_COLOR_MATERIAL);
@@ -47,7 +62,28 @@ public:
         glVertexPointer(3, GL_FLOAT, 0, tri_pos_.data());
         glNormalPointer(GL_FLOAT, 0, tri_normal_.data());
         glColorPointer(3, GL_FLOAT, 0, tri_color_.data());
-        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(tri_pos_.size()));
+        for (const auto& b : batches_) {
+            const Look* look = textured && b.material >= 0 && b.material < static_cast<int32_t>(looks_.size()) ? &looks_[b.material] : nullptr;
+            if (look) {
+                glDisableClientState(GL_COLOR_ARRAY);
+                glColor4fv(glm::value_ptr(look->color));
+                if (look->texture) {
+                    glEnable(GL_TEXTURE_2D);
+                    glBindTexture(GL_TEXTURE_2D, look->texture);
+                    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+                    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+                    glTexCoordPointer(2, GL_FLOAT, 0, tri_uv_.data());
+                }
+                if (look->cutoff > 0.0f) { glEnable(GL_ALPHA_TEST); glAlphaFunc(GL_GEQUAL, look->cutoff); }
+                if (!look->blend) glDisable(GL_BLEND);
+            }
+            glDrawArrays(GL_TRIANGLES, b.first, b.count);
+            glDisable(GL_TEXTURE_2D);
+            glDisable(GL_ALPHA_TEST);
+            glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+            glEnableClientState(GL_COLOR_ARRAY);
+            glEnable(GL_BLEND);
+        }
         glDisableClientState(GL_COLOR_ARRAY);
         glDisableClientState(GL_NORMAL_ARRAY);
         glDisable(GL_POLYGON_OFFSET_FILL);
@@ -62,6 +98,58 @@ public:
     }
 
 private:
+    struct Batch { int32_t material; GLint first; GLsizei count; };
+    struct Look { glm::vec4 color{1.0f}; GLuint texture = 0; float cutoff = 0.0f; bool blend = false; };
+
+    void LoadMaterials(const MaterialSetPtr& set) {
+        for (const auto& [image, id] : textures_) glDeleteTextures(1, &id);
+        textures_.clear();
+        looks_.clear();
+        materials_ = set;
+        if (!set) return;
+        for (size_t i = 0; i < set->materials.Size(); ++i) {
+            const auto& m = set->materials[i];
+            Look look;
+            const auto& factor = m["pbrMetallicRoughness"]["baseColorFactor"];
+            // glTF stores this color in linear light; the fixed pipeline draws display values.
+            for (int k = 0; k < 4; ++k) {
+                const float c = std::clamp(static_cast<float>(factor[k].Num(1.0)), 0.0f, 1.0f);
+                look.color[k] = k < 3 ? std::pow(c, 1.0f / 2.2f) : c;
+            }
+            const std::string& alpha = m["alphaMode"].string;
+            look.blend = alpha == "BLEND";
+            if (alpha == "MASK") look.cutoff = static_cast<float>(m["alphaCutoff"].Num(0.5));
+            const int image = set->BaseColorImage(i);
+            if (image >= 0) {
+                auto [it, fresh] = textures_.try_emplace(image, 0u);
+                if (fresh) it->second = Upload(DecodeImage(set->image_bytes[image]));
+                look.texture = it->second;
+            }
+            looks_.push_back(look);
+        }
+    }
+
+    static GLuint Upload(const DecodedImage& img) {
+        if (img.rgba.empty()) return 0;
+        GLint limit = 0;
+        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &limit);
+        if (img.width > limit || img.height > limit) return 0;
+        constexpr GLenum kGenerateMipmap = 0x8191;  // OpenGL 1.4; missing from the Windows header
+        GLuint id = 0;
+        glGenTextures(1, &id);
+        glBindTexture(GL_TEXTURE_2D, id);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, kGenerateMipmap, GL_TRUE);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        // Mesh UVs have V pointing up, so the last image row goes first.
+        std::vector<uint8_t> flipped(img.rgba.size());
+        const size_t row = static_cast<size_t>(img.width) * 4;
+        for (int y = 0; y < img.height; ++y) std::copy_n(img.rgba.begin() + static_cast<std::ptrdiff_t>(row * (img.height - 1 - y)), row, flipped.begin() + static_cast<std::ptrdiff_t>(row * y));
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img.width, img.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, flipped.data());
+        return id;
+    }
+
     // Blue = negative (saddle or hollow), white = flat, red = positive; scaled to the 95th percentile.
     static std::vector<glm::vec3> CurvatureColors(const HalfEdgeMesh& m, ShadeMode mode) {
         const Curvature c = ComputeCurvature(m);
@@ -83,6 +171,11 @@ private:
         return out;
     }
 
+    MaterialSetPtr materials_;
+    std::vector<Look> looks_;
+    std::map<int, GLuint> textures_;
+    std::vector<Batch> batches_;
+    std::vector<glm::vec2> tri_uv_;
     std::vector<glm::vec3> tri_pos_, tri_normal_, tri_color_, lines_;
 };
 

@@ -46,6 +46,8 @@ public:
             std::string error;
             if (!GLBBridge::ImportGLB(glb, out_mesh, &error)) { status = "bag-server replied, but: " + error; return false; }
             status = "Generated " + glb;
+            const std::string& fallback = reply["fallback_reason"].string;  // sent by bag-server 0.3 and later
+            if (!fallback.empty()) status += " with the simpler '" + reply["model_used"].string + "' method: " + fallback;
             return true;
         } catch (const std::exception& e) {
             status = std::string("Unexpected reply from bag-server: ") + e.what();

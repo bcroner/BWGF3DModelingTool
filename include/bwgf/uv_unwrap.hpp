@@ -121,6 +121,10 @@ inline UnwrapResult UnwrapHarmonic(HalfEdgeMesh& mesh) {
     const auto& H = mesh.half_edges;
     const int32_t nf = static_cast<int32_t>(mesh.faces.size());
     if (nf == 0) { res.message = "mesh has no faces"; return res; }
+    if (mesh.HasTextures()) {
+        res.message = "new UVs would scramble this model's textures; remove its materials first";
+        return res;
+    }
 
     // Connected pieces, by shared edges.
     std::vector<std::vector<int32_t>> pieces;

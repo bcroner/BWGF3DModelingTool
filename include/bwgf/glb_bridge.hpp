@@ -1,5 +1,6 @@
 #pragma once
-// Binary glTF 2.0 geometry: positions, normals and UVs. Materials, textures and animation are not kept.
+// Binary glTF 2.0: positions, normals, UVs, materials and textures. Skeletons, animation and vertex
+// colors are not kept.
 #include "bwgf/binary_io.hpp"
 #include "bwgf/half_edge_mesh.hpp"
 #include "bwgf/json.hpp"
@@ -15,48 +16,90 @@ public:
     static std::vector<uint8_t> Encode(const HalfEdgeMesh& mesh) {
         const auto rb = mesh.BuildRenderBuffers();
         if (rb.indices.empty()) throw std::runtime_error("mesh has no faces to export");
-        const bool uvs = mesh.HasUVs();
-        const size_t nv = rb.positions.size(), ni = rb.indices.size();
+        const MaterialSet* mats = mesh.materials.get();
+        const bool uvs = mesh.HasUVs() || mesh.HasTextures();
+        const size_t nv = rb.positions.size();
+        const int32_t nm = mats ? static_cast<int32_t>(mats->materials.Size()) : 0;
         glm::vec3 lo = rb.positions[0], hi = lo;
         for (const auto& p : rb.positions) { lo = glm::min(lo, p); hi = glm::max(hi, p); }
-        const size_t idx = ni * 4, vec = nv * 12, tex = uvs ? nv * 8 : 0, total = idx + 2 * vec + tex;
-        if (total > 0xF0000000u) throw std::runtime_error("mesh is too large for a GLB file");
 
-        std::ostringstream j;
-        j.imbue(std::locale::classic());
-        j.precision(std::numeric_limits<float>::max_digits10);
-        j << R"({"asset":{"version":"2.0","generator":"BWGF3DModelingTool"},"scene":0,"scenes":[{"nodes":[0]}],)"
-          << R"("nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":1,"NORMAL":2)"
-          << (uvs ? R"(,"TEXCOORD_0":3)" : "") << R"(},"indices":0}]}],"buffers":[{"byteLength":)" << total
-          << R"(}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":)" << idx << R"(,"target":34963})";
-        auto view = [&](size_t off, size_t len) {
-            j << R"(,{"buffer":0,"byteOffset":)" << off << R"(,"byteLength":)" << len << R"(,"target":34962})";
+        ByteWriter bin;
+        std::ostringstream views, accessors, prims;
+        for (auto* o : {&views, &accessors, &prims}) {
+            o->imbue(std::locale::classic());
+            o->precision(std::numeric_limits<float>::max_digits10);
+        }
+        int view_count = 0, accessor_count = 0;
+        size_t view_start = 0;
+        auto end_view = [&](int target) {
+            views << (view_count ? "," : "") << R"({"buffer":0,"byteOffset":)" << view_start << R"(,"byteLength":)"
+                  << bin.bytes.size() - view_start;
+            if (target) views << R"(,"target":)" << target;
+            views << '}';
+            while (bin.bytes.size() % 4) bin.bytes.push_back(0);
+            view_start = bin.bytes.size();
+            return view_count++;
         };
-        view(idx, vec);
-        view(idx + vec, vec);
-        if (uvs) view(idx + 2 * vec, tex);
-        j << R"(],"accessors":[{"bufferView":0,"componentType":5125,"count":)" << ni << R"(,"type":"SCALAR"},)"
-          << R"({"bufferView":1,"componentType":5126,"count":)" << nv << R"(,"type":"VEC3","min":[)"
-          << lo.x << ',' << lo.y << ',' << lo.z << R"(],"max":[)" << hi.x << ',' << hi.y << ',' << hi.z
-          << R"(]},{"bufferView":2,"componentType":5126,"count":)" << nv << R"(,"type":"VEC3"})";
-        if (uvs) j << R"(,{"bufferView":3,"componentType":5126,"count":)" << nv << R"(,"type":"VEC2"})";
-        j << "]}";
-        std::string json = j.str();
+        auto accessor = [&](int view, int component, size_t count, const char* type) -> std::ostream& {
+            accessors << (accessor_count++ ? "," : "") << R"({"bufferView":)" << view << R"(,"componentType":)" << component
+                      << R"(,"count":)" << count << R"(,"type":")" << type << '"';
+            return accessors;
+        };
+        for (const auto& p : rb.positions) for (int k = 0; k < 3; ++k) bin.Put(p[k]);
+        accessor(end_view(34962), 5126, nv, "VEC3") << R"(,"min":[)" << lo.x << ',' << lo.y << ',' << lo.z << R"(],"max":[)"
+                                                   << hi.x << ',' << hi.y << ',' << hi.z << "]}";
+        for (const auto& n : rb.normals) for (int k = 0; k < 3; ++k) bin.Put(n[k]);
+        accessor(end_view(34962), 5126, nv, "VEC3") << '}';
+        if (uvs) {
+            for (const auto& t : rb.uvs) { bin.Put(t.x); bin.Put(1.0f - t.y); }  // glTF's V axis points down
+            accessor(end_view(34962), 5126, nv, "VEC2") << '}';
+        }
+        // One primitive per material in use, all sharing the vertex data.
+        std::map<int32_t, std::vector<uint32_t>> groups;
+        for (size_t t = 0; t < rb.triangle_material.size(); ++t) {
+            const int32_t m = rb.triangle_material[t];
+            auto& g = groups[m >= 0 && m < nm ? m : -1];
+            g.insert(g.end(), rb.indices.begin() + static_cast<std::ptrdiff_t>(3 * t), rb.indices.begin() + static_cast<std::ptrdiff_t>(3 * t + 3));
+        }
+        for (const auto& [m, idx] : groups) {
+            for (uint32_t i : idx) bin.Put(i);
+            prims << (prims.tellp() > 0 ? "," : "") << R"({"attributes":{"POSITION":0,"NORMAL":1)" << (uvs ? R"(,"TEXCOORD_0":2)" : "")
+                  << R"(},"indices":)" << accessor_count;
+            if (m >= 0) prims << R"(,"material":)" << m;
+            prims << '}';
+            accessor(end_view(34963), 5125, idx.size(), "SCALAR") << '}';
+        }
+        std::string extra;
+        if (nm) {
+            extra += ",\"materials\":" + mats->materials.Dump();
+            if (mats->textures.Size()) extra += ",\"textures\":" + mats->textures.Dump();
+            if (mats->samplers.Size()) extra += ",\"samplers\":" + mats->samplers.Dump();
+            if (mats->extensions_used.Size()) extra += ",\"extensionsUsed\":" + mats->extensions_used.Dump();
+            Json images = mats->images;
+            for (size_t i = 0; i < images.items.size(); ++i) {
+                if (mats->image_bytes[i].empty()) continue;
+                bin.bytes.insert(bin.bytes.end(), mats->image_bytes[i].begin(), mats->image_bytes[i].end());
+                images.items[i].members["bufferView"] = Json::Number(end_view(0));
+            }
+            if (images.Size()) extra += ",\"images\":" + images.Dump();
+        }
+        if (bin.bytes.size() > 0xF0000000u) throw std::runtime_error("mesh is too large for a GLB file");
+        std::string json = R"({"asset":{"version":"2.0","generator":"BWGF3DModelingTool"},"scene":0,"scenes":[{"nodes":[0]}],)"
+                           R"("nodes":[{"mesh":0}],"meshes":[{"primitives":[)" + prims.str() +
+                           R"(]}],"buffers":[{"byteLength":)" + std::to_string(bin.bytes.size()) + R"(}],"bufferViews":[)" +
+                           views.str() + R"(],"accessors":[)" + accessors.str() + "]" + extra + "}";
         while (json.size() % 4) json += ' ';
 
         ByteWriter w;
         w.Put(uint32_t{0x46546C67});
         w.Put(uint32_t{2});
-        w.Put(static_cast<uint32_t>(12 + 8 + json.size() + 8 + total));
+        w.Put(static_cast<uint32_t>(12 + 8 + json.size() + 8 + bin.bytes.size()));
         w.Put(static_cast<uint32_t>(json.size()));
         w.Put(uint32_t{0x4E4F534A});
         w.bytes.insert(w.bytes.end(), json.begin(), json.end());
-        w.Put(static_cast<uint32_t>(total));
+        w.Put(static_cast<uint32_t>(bin.bytes.size()));
         w.Put(uint32_t{0x004E4942});
-        for (uint32_t i : rb.indices) w.Put(i);
-        for (const auto& p : rb.positions) for (int k = 0; k < 3; ++k) w.Put(p[k]);
-        for (const auto& n : rb.normals) for (int k = 0; k < 3; ++k) w.Put(n[k]);
-        if (uvs) for (const auto& t : rb.uvs) { w.Put(t.x); w.Put(1.0f - t.y); }  // glTF's V axis points down
+        w.bytes.insert(w.bytes.end(), bin.bytes.begin(), bin.bytes.end());
         return w.bytes;
     }
 
@@ -86,6 +129,7 @@ public:
                 e.string == "KHR_mesh_quantization") throw std::runtime_error("unsupported glTF extension " + e.string);
         }
         HalfEdgeMesh mesh;
+        mesh.materials = Materials(doc, bin);
         const auto& nodes = doc["nodes"];
         const auto& scene = doc["scenes"][doc["scene"].Index()];
         if (scene["nodes"].Size()) for (const auto& n : scene["nodes"].items) Node(doc, bin, n.Index(), glm::mat4(1.0f), 0, mesh);
@@ -126,6 +170,42 @@ private:
         for (const auto& c : n["children"].items) Node(doc, bin, c.Index(), world, depth + 1, out);
     }
 
+    static MaterialSetPtr Materials(const Json& doc, const std::vector<uint8_t>& bin) {
+        if (!doc["materials"].Size()) return nullptr;
+        auto set = std::make_shared<MaterialSet>();
+        set->materials = doc["materials"];
+        for (auto& m : set->materials.items) DropOtherUvSets(m);
+        set->textures = doc["textures"];
+        set->samplers = doc["samplers"];
+        set->images = doc["images"];
+        for (auto& image : set->images.items) {
+            std::vector<uint8_t> bytes;
+            if (image.Has("bufferView")) {
+                const auto& v = doc["bufferViews"][image["bufferView"].Index()];
+                const size_t off = v["byteOffset"].Index(), len = v["byteLength"].Index();
+                if (v["buffer"].Index() != 0 || off > bin.size() || len > bin.size() - off) throw std::runtime_error("GLB image runs past its data");
+                bytes.assign(bin.begin() + static_cast<std::ptrdiff_t>(off), bin.begin() + static_cast<std::ptrdiff_t>(off + len));
+                image.members.erase("bufferView");
+            }
+            set->image_bytes.push_back(std::move(bytes));
+        }
+        for (const auto& e : doc["extensionsUsed"].items) {
+            if (e.string.find("_materials_") == std::string::npos && e.string.find("_texture_") == std::string::npos) continue;
+            set->extensions_used.type = Json::Type::Array;
+            set->extensions_used.items.push_back(e);
+        }
+        return set;
+    }
+
+    // Only the first UV set is kept, so a map that needs another one cannot be shown correctly.
+    static void DropOtherUvSets(Json& j) {
+        for (auto it = j.members.begin(); it != j.members.end();) {
+            if (it->second.Has("index") && it->second["texCoord"].Num() != 0.0) it = j.members.erase(it);
+            else DropOtherUvSets((it++)->second);
+        }
+        for (auto& i : j.items) DropOtherUvSets(i);
+    }
+
     struct View { const uint8_t* data; size_t count, stride, component; };
 
     static View Accessor(const Json& doc, const std::vector<uint8_t>& bin, size_t i, size_t width) {
@@ -160,6 +240,11 @@ private:
             const auto pos = Accessor(doc, bin, prim["attributes"]["POSITION"].Index(), 3);
             if (pos.component != 5126) throw std::runtime_error("GLB positions are not 32-bit floats");
             const int32_t base = static_cast<int32_t>(out.vertices.size());
+            int32_t material = -1;
+            if (prim.Has("material")) {
+                if (prim["material"].Index() >= doc["materials"].Size()) throw std::runtime_error("GLB material is missing");
+                material = static_cast<int32_t>(prim["material"].Index());
+            }
             for (size_t i = 0; i < pos.count; ++i) {
                 float p[3];
                 std::memcpy(p, pos.data + i * pos.stride, 12);
@@ -194,7 +279,7 @@ private:
                 std::vector<glm::vec2> c;
                 if (!uv.empty()) c = {uv[t[0]], uv[t[1]], uv[t[2]]};
                 out.AddPolygonFace({base + static_cast<int32_t>(t[0]), base + static_cast<int32_t>(t[1]),
-                                    base + static_cast<int32_t>(t[2])}, c);
+                                    base + static_cast<int32_t>(t[2])}, c, material);
             }
         }
     }
