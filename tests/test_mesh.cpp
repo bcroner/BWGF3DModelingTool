@@ -534,6 +534,17 @@ static void TestRebake() {
     auto plain = HalfEdgeMesh::CreateTorus();
     CHECK(UnwrapAndRebake(plain).ok && plain.HasUVs());
 
+    // A very long tube squeezes one chart beyond float precision; the unwrap has to recover by itself.
+    HalfEdgeMesh tube;
+    for (int i = 0; i <= 200; ++i) for (int k = 0; k < 8; ++k) {
+        const float t = 6.2831853f * k / 8;
+        tube.AddVertex({0.05f * std::cos(t), 0.05f * std::sin(t), 0.1f * i});
+        if (i) tube.AddPolygonFace({(i - 1) * 8 + k, (i - 1) * 8 + (k + 1) % 8, i * 8 + (k + 1) % 8, i * 8 + k});
+    }
+    tube.Finalize();
+    const auto long_one = UnwrapHarmonic(tube);
+    CHECK(long_one.ok && long_one.flipped == 0 && long_one.charts > 1);
+
     // Flat patches stay valid on every shape.
     for (auto [name, m] : Shapes()) {
         const auto p = UnwrapHarmonic(m, {true});

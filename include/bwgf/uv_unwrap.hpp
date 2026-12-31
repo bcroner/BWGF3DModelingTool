@@ -338,6 +338,12 @@ inline UnwrapResult UnwrapHarmonic(HalfEdgeMesh& mesh, const UnwrapSettings& set
     }
     res.charts = static_cast<int>(pieces.size());
     res.ok = true;
+    if (res.flipped && !settings.flat_patches) {
+        // A long shape was squeezed beyond float precision. Flat patches do not have that problem.
+        HalfEdgeMesh other = mesh;
+        const UnwrapResult retry = UnwrapHarmonic(other, {true});
+        if (retry.ok && retry.flipped < res.flipped) { mesh = std::move(other); return retry; }
+    }
     return res;
 }
 
