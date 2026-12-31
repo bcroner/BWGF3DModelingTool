@@ -1,15 +1,12 @@
 #pragma once
 // OpenGL 2.1 viewport: runs on every desktop, including macOS, without a GL loader.
 #include "bwgf/ddg.hpp"
+#include "bwgf/image_codec.hpp"
 #include "bwgf/picking.hpp"
 #include <GLFW/glfw3.h>
 #include <glm/gtc/type_ptr.hpp>
 
 namespace bwgf {
-
-// Decodes image files into OpenGL textures; provided by the application (see src/texture_loader.cpp).
-struct DecodedImage { int width = 0, height = 0; std::vector<uint8_t> rgba; };
-DecodedImage DecodeImage(const std::vector<uint8_t>& file);
 
 enum class ShadeMode { Smooth = 0, Flat, MeanCurvature, GaussianCurvature };
 
@@ -129,7 +126,7 @@ private:
         }
     }
 
-    static GLuint Upload(const DecodedImage& img) {
+    static GLuint Upload(const Image& img) {
         if (img.rgba.empty()) return 0;
         GLint limit = 0;
         glGetIntegerv(GL_MAX_TEXTURE_SIZE, &limit);

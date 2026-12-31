@@ -69,6 +69,7 @@ public:
         return "null";
     }
 
+    static Json String(const std::string& s) { Json j; j.type = Type::String; j.string = s; return j; }
     static Json Number(double n) { Json j; j.type = Type::Number; j.number = n; return j; }
 
     static std::string Quote(const std::string& s) {

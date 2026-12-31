@@ -2,7 +2,7 @@
 #include "bdb_crystal_loader.hpp"
 #include "bwgf/io_bridges.hpp"
 #include "bwgf/modifiers.hpp"
-#include "bwgf/uv_unwrap.hpp"
+#include "bwgf/texture_bake.hpp"
 #include "conformal_uv_bdb.hpp"
 #include "bwgf/sculpt_brush.hpp"
 #include <glm/gtc/matrix_transform.hpp>
@@ -29,8 +29,8 @@ Steps run in the order given:
   --fair T               implicit Laplacian fairing, T in mean vertex areas (e.g. 5)
   --brush X Y Z R S      push out (S > 0) or in (S < 0) around a point, radius R
   --scale S              uniform scale
-  --unwrap               harmonic UV unwrap
-  --strip-materials      remove materials and textures (needed before --unwrap on a textured model)
+  --unwrap               harmonic UV unwrap; textures are repainted to match
+  --strip-materials      remove materials and textures
   --info                 print mesh statistics
   -o OUTPUT              save here; the extension picks the format
 )";
@@ -44,6 +44,7 @@ void PrintInfo(const HalfEdgeMesh& m) {
               << "\narea " << m.SurfaceArea();
     if (m.IsClosed()) std::cout << " | volume " << m.Volume();
     if (m.materials) std::cout << " | materials " << m.materials->materials.Size() << ", images " << m.materials->images.Size();
+    if (m.rig) std::cout << " | joints " << m.rig->joints.size() << ", animations " << m.rig->animations.size();
     std::cout << " | total angle defect / 2pi " << c.total_angle_defect / (2.0 * kPi)
               << "\nbounds [" << lo.x << ", " << lo.y << ", " << lo.z << "] .. [" << hi.x << ", " << hi.y << ", " << hi.z << "]\n";
 }
@@ -101,8 +102,9 @@ int Run(const std::vector<std::string>& a) {
         else throw std::runtime_error("unknown shape '" + s + "'");
     } else {
         if (a[0][0] == '-') throw std::runtime_error("unknown option '" + a[0] + "' (see --help)");
-        std::string error;
-        if (!LoadMesh(a[0], m, &error)) throw std::runtime_error(a[0] + ": " + error);
+        std::string error, notes;
+        if (!LoadMesh(a[0], m, &error, &notes)) throw std::runtime_error(a[0] + ": " + error);
+        if (!notes.empty()) std::cout << notes << '\n';
     }
     bool reported = false;
     for (++i; i < a.size(); ++i) {
@@ -149,9 +151,13 @@ int Run(const std::vector<std::string>& a) {
         } else if (opt == "--scale") {
             m.Transform(glm::scale(glm::mat4(1.0f), glm::vec3(Number(next(opt)))));
         } else if (opt == "--unwrap") {
-            const auto r = UnwrapHarmonic(m);
+            const auto r = UnwrapAndRebake(m);
             if (!r.ok) throw std::runtime_error("unwrap failed: " + r.message);
             std::cout << "unwrapped " << r.charts << " chart(s), " << r.seam_edges << " seam edges, " << r.flipped << " flipped triangles\n";
+            if (r.texture_size) {
+                std::cout << "repainted textures at " << r.texture_size << " x " << r.texture_size << "; "
+                          << static_cast<int>(100.0 * r.sharp) << "% of the surface keeps at least half its detail\n";
+            }
         } else if (opt == "--strip-materials") {
             m.RemoveMaterials();
         } else if (opt == "--info") {
@@ -161,7 +167,7 @@ int Run(const std::vector<std::string>& a) {
             const auto& path = next(opt);
             std::string error;
             if (!SaveMesh(m, path, &error)) throw std::runtime_error(error);
-            std::cout << "wrote " << path << (m.materials && LowerExtension(path) != "glb" ? " (without materials; use .glb to keep them)" : "") << '\n';
+            std::cout << "wrote " << path << ((m.materials || m.rig) && LowerExtension(path) != "glb" ? " (without materials or animation; use .glb to keep them)" : "") << '\n';
             reported = true;
         } else {
             throw std::runtime_error("unknown option '" + opt + "' (see --help)");

@@ -3,7 +3,7 @@
 #include "bwgf/document.hpp"
 #include "bwgf/io_bridges.hpp"
 #include "bwgf/sculpt_brush.hpp"
-#include "bwgf/uv_unwrap.hpp"
+#include "bwgf/texture_bake.hpp"
 #include "bwgf/viewport.hpp"
 
 #include <imgui.h>
@@ -19,7 +19,7 @@ using namespace bwgf;
 
 namespace {
 
-struct BagJob {
+struct Job {
     std::atomic<bool> done{false};
     bool ok = false;
     HalfEdgeMesh mesh;
@@ -41,13 +41,17 @@ struct App {
     bool wireframe = true;
     bool textured = true;
     bool show_uv = false;
+    int animation = -1;         // the one being previewed, or -1 while editing
+    bool playing = true;
+    float time = 0.0f;
     bool uncommitted = false;   // edits since the last undo step
     bool stale = true;          // `shown` and `drawable` need rebuilding
     std::string status = "Ready";
     char path[1024] = "model.bdb";
     char bag_url[256] = "http://127.0.0.1:8420";
     char bag_prompt[512] = "";
-    std::shared_ptr<BagJob> job;
+    std::shared_ptr<Job> job;      // text-to-3D request in progress
+    std::shared_ptr<Job> repaint;  // unwrap of a textured model in progress
     float extrude_distance = 0.4f, extrude_inset = 0.0f;
 
     // Active stroke or element drag
@@ -60,25 +64,30 @@ struct App {
 
     App() { Reset(HalfEdgeMesh::CreateBox(2.0f), "Ready"); history = History(doc); uncommitted = false; }
 
+    bool Previewing() const { return animation >= 0; }
+
     void Edited() { uncommitted = stale = true; }
 
     void Reset(HalfEdgeMesh mesh, const std::string& message) {
         doc = Document{};
         doc.base = std::move(mesh);
         selected = -1;
+        animation = -1;
         const auto [lo, hi] = doc.base.Bounds();
         camera.Frame(lo, hi);
+        sculpt.radius = std::max(0.1f * glm::length(hi - lo), 1e-6f);
+        sculpt.strength = 0.09f * sculpt.radius;
         status = message;
         Edited();
     }
 
     void Load(const std::string& file) {
         HalfEdgeMesh m;
-        std::string error;
-        if (LoadMesh(file, m, &error)) {
-            const std::string note = "Opened " + file;
+        std::string error, notes;
+        if (LoadMesh(file, m, &error, &notes)) {
+            const std::string note = "Opened " + file + (notes.empty() ? "" : ". " + notes);
             Reset(std::move(m), note);
-            // GLB skeletons and animation are not kept, so never default to overwriting the original.
+            // A GLB can hold things that are not kept (morph targets, vertex colors), so never default to overwriting the original.
             const bool glb = LowerExtension(file) == "glb";
             const std::string stem = glb ? file.substr(0, file.size() - 4) : file;
             const bool ours = stem.size() >= 7 && stem.compare(stem.size() - 7, 7, "_edited") == 0;
@@ -91,7 +100,7 @@ struct App {
         std::string error;
         const HalfEdgeMesh baked = doc.Baked();
         status = SaveMesh(baked, path, &error) ? std::string("Saved ") + path : "Could not save: " + error;
-        if (error.empty() && baked.materials && LowerExtension(path) != "glb") status += " (without materials; use .glb to keep them)";
+        if (error.empty() && (baked.materials || baked.rig) && LowerExtension(path) != "glb") status += " (without materials or animation; use .glb to keep them)";
     }
 
     void StepHistory(bool undo) {
@@ -109,9 +118,10 @@ struct App {
     }
 
     void Refresh() {
-        if (!stale) return;
-        shown = sculpt.enabled ? doc.base : doc.Evaluate();
-        drawable.Update(shown, shade);
+        if (stale) shown = sculpt.enabled ? doc.base : doc.Evaluate();
+        if (Previewing() && (!shown.rig || animation >= static_cast<int>(shown.rig->animations.size()))) { animation = -1; stale = true; }
+        if (Previewing()) drawable.Update(shown.Posed(animation, time), shade);
+        else if (stale) drawable.Update(shown, shade);
         stale = false;
     }
 
@@ -254,6 +264,46 @@ void DrawModelPanel(App& a, ImVec2 size) {
     ImGui::End();
 }
 
+void DrawAnimationControls(App& a) {
+    if (!a.shown.rig || a.shown.rig->animations.empty()) return;
+    const Rig& rig = *a.shown.rig;
+    ImGui::SeparatorText("Animation");
+    auto name = [&](int i) { return i < 0 ? std::string("None (edit)") : rig.animations[i].name.empty() ? "Animation " + std::to_string(i + 1) : rig.animations[i].name; };
+    if (ImGui::BeginCombo("Preview", name(a.animation).c_str())) {
+        for (int i = -1; i < static_cast<int>(rig.animations.size()); ++i) {
+            ImGui::PushID(i);
+            if (ImGui::Selectable(name(i).c_str(), i == a.animation)) { a.animation = i; a.time = 0.0f; a.playing = true; a.stale = true; }
+            ImGui::PopID();
+        }
+        ImGui::EndCombo();
+    }
+    if (!a.Previewing()) return;
+    const float end = rig.Duration(a.animation);
+    if (a.playing && end > 0.0f) a.time = std::fmod(a.time + ImGui::GetIO().DeltaTime, end);
+    if (ImGui::Button(a.playing ? "Pause" : "Play", {60, 0})) a.playing = !a.playing;
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::SliderFloat("##time", &a.time, 0.0f, end, "%.2f s")) a.playing = false;
+    ImGui::TextDisabled("Choose None to go back to editing");
+}
+
+// Unwraps in the background, since repainting large textures takes a few seconds.
+void StartRepaint(App& a) {
+    a.repaint = std::make_shared<Job>();
+    a.repaint->mesh = a.doc.Evaluate();
+    a.status = "Repainting textures...";
+    std::thread([job = a.repaint] {
+        try {
+            const auto r = UnwrapAndRebake(job->mesh);
+            job->ok = r.ok;
+            job->status = r.ok ? "Unwrapped into " + std::to_string(r.charts) + " chart(s) and repainted the textures at " + std::to_string(r.texture_size) +
+                                     " px; " + std::to_string(static_cast<int>(100.0 * r.sharp)) + "% of the surface keeps at least half its detail"
+                               : "Unwrap failed: " + r.message;
+        } catch (const std::exception& e) { job->status = std::string("Unwrap failed: ") + e.what(); }
+        job->done = true;
+    }).detach();
+}
+
 void DrawToolsPanel(App& a, ImVec2 size) {
     ImGui::SetNextWindowPos({size.x - 310, 10}, ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize({300, size.y - 20}, ImGuiCond_FirstUseEver);
@@ -296,7 +346,9 @@ void DrawToolsPanel(App& a, ImVec2 size) {
     }
 
     ImGui::SeparatorText("UVs");
-    if (ImGui::Button("Unwrap (harmonic)", {-1, 0})) {
+    const bool unwrap = ImGui::Button("Unwrap (harmonic)", {-1, 0});
+    if (unwrap && a.doc.base.HasTextures()) StartRepaint(a);
+    else if (unwrap) {
         HalfEdgeMesh m = a.doc.Evaluate();
         const auto r = UnwrapHarmonic(m);
         a.status = r.ok ? "Unwrapped into " + std::to_string(r.charts) + " chart(s), " + std::to_string(r.seam_edges) + " seam edges"
@@ -327,12 +379,14 @@ void DrawToolsPanel(App& a, ImVec2 size) {
     if (a.shown.materials) { ImGui::SameLine(); ImGui::Checkbox("Materials", &a.textured); }
     if (ImGui::Button("Frame model (F)", {-1, 0})) { const auto [l, h] = a.doc.Baked().Bounds(); a.camera.Frame(l, h); }
 
+    DrawAnimationControls(a);
+
     ImGui::SeparatorText("Generate (BriansAssetGenerator)");
     ImGui::InputText("Server", a.bag_url, sizeof a.bag_url);
     ImGui::InputText("Prompt", a.bag_prompt, sizeof a.bag_prompt);
     ImGui::BeginDisabled(a.job != nullptr || !a.bag_prompt[0]);
     if (ImGui::Button(a.job ? "Generating..." : "Generate", {-1, 0})) {
-        a.job = std::make_shared<BagJob>();
+        a.job = std::make_shared<Job>();
         a.status = "Waiting for bag-server...";
         // Detached so that closing the window never waits for the server.
         std::thread([job = a.job, url = std::string(a.bag_url), prompt = std::string(a.bag_prompt)] {
@@ -348,6 +402,28 @@ void DrawToolsPanel(App& a, ImVec2 size) {
     ImGui::TextWrapped("%s", a.status.c_str());
     ImGui::PopItemWidth();
     ImGui::End();
+}
+
+void FinishRepaint(App& a) {
+    if (!a.repaint) return;
+    if (!a.repaint->done) {
+        ImGui::OpenPopup("Repainting textures");
+        ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, {0.5f, 0.5f});
+        if (ImGui::BeginPopupModal("Repainting textures", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted("Fitting the textures to the new layout...");
+            ImGui::EndPopup();
+        }
+        return;
+    }
+    if (a.repaint->ok) {
+        a.doc.base = std::move(a.repaint->mesh);  // modifiers are part of the result now
+        a.doc.stack.modifiers.clear();
+        a.selected = -1;
+        a.show_uv = true;
+        a.Edited();
+    }
+    a.status = a.repaint->status;
+    a.repaint.reset();
 }
 
 void DrawUvPanel(App& a) {
@@ -374,7 +450,7 @@ void DrawUvPanel(App& a) {
 }
 
 void HandleGizmo(App& a, const glm::mat4& view, const glm::mat4& proj, ImVec2 size) {
-    if (a.sculpt.enabled) { a.gizmo_active = false; return; }
+    if (a.sculpt.enabled || a.Previewing() || a.repaint) { a.gizmo_active = false; return; }
     ImGuizmo::SetOrthographic(false);
     ImGuizmo::SetDrawlist(ImGui::GetBackgroundDrawList());
     ImGuizmo::SetRect(0, 0, size.x, size.y);
@@ -440,6 +516,7 @@ void Sculpt(App& a, const Ray& ray, bool pressed, bool down) {
 
 void HandleInput(App& a, const glm::mat4& view, const glm::mat4& proj, ImVec2 size) {
     const ImGuiIO& io = ImGui::GetIO();
+    if (a.repaint) return;
     if (!io.WantTextInput) {
         if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z)) a.StepHistory(!io.KeyShift);
         if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y)) a.StepHistory(false);
@@ -448,7 +525,7 @@ void HandleInput(App& a, const glm::mat4& view, const glm::mat4& proj, ImVec2 si
             if (ImGui::IsKeyPressed(ImGuiKey_F, false)) { const auto [l, h] = a.doc.Baked().Bounds(); a.camera.Frame(l, h); }
             if (ImGui::IsKeyPressed(ImGuiKey_B, false)) { a.sculpt.enabled = !a.sculpt.enabled; a.selected = -1; a.stale = true; }
         }
-        if (!io.KeyCtrl && !a.sculpt.enabled) {
+        if (!io.KeyCtrl && !a.sculpt.enabled && !a.Previewing()) {
             for (int k = 0; k < 4; ++k) if (ImGui::IsKeyPressed(static_cast<ImGuiKey>(ImGuiKey_1 + k), false)) { a.select = static_cast<SelectMode>(k); a.selected = -1; }
             if (ImGui::IsKeyPressed(ImGuiKey_W, false)) a.gizmo = ImGuizmo::TRANSLATE;
             if (ImGui::IsKeyPressed(ImGuiKey_E, false)) a.gizmo = ImGuizmo::ROTATE;
@@ -468,6 +545,7 @@ void HandleInput(App& a, const glm::mat4& view, const glm::mat4& proj, ImVec2 si
         }
         if (io.MouseWheel != 0.0f) a.camera.Zoom(io.MouseWheel);
     }
+    if (a.Previewing()) { a.stroking = false; a.hover.face = -1; return; }
     if (a.sculpt.enabled) {
         if (blocked && !a.stroking) a.hover.face = -1;
         else Sculpt(a, MakeRay(ndc, view, proj, a.doc.transform), pressed, ImGui::IsMouseDown(ImGuiMouseButton_Left));
@@ -553,6 +631,7 @@ int main(int argc, char** argv) {
         DrawModelPanel(app, size);
         DrawToolsPanel(app, size);
         DrawUvPanel(app);
+        FinishRepaint(app);
         const glm::mat4 view = app.camera.ViewMatrix(), proj = app.camera.ProjMatrix(size.x / size.y);
         HandleGizmo(app, view, proj, size);
         HandleInput(app, view, proj, size);
@@ -566,7 +645,7 @@ int main(int argc, char** argv) {
         glMultMatrixf(glm::value_ptr(app.doc.transform));
         app.drawable.Draw(app.wireframe, app.textured);
         if (app.sculpt.enabled) { if (app.hover.face >= 0) DrawBrushRing(app.hover.position, app.hover.normal, app.sculpt.radius); }
-        else DrawSelection(app.doc.base, app.select, app.selected);
+        else if (!app.Previewing()) DrawSelection(app.doc.base, app.select, app.selected);
         glPopMatrix();
 
         ImGui::Render();

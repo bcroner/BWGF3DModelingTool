@@ -1,5 +1,6 @@
 #pragma once
 #include "bwgf/material.hpp"
+#include "bwgf/rig.hpp"
 #include <glm/glm.hpp>
 #include <algorithm>
 #include <array>
@@ -19,6 +20,7 @@ struct Vertex {
     glm::vec3 normal{0.0f, 1.0f, 0.0f};
     int32_t half_edge{-1};      // one outgoing half-edge, or -1 when unused
     uint8_t atomic_number{0};   // carried through BDB1 crystal files; 0 = not an atom
+    SkinWeights skin;           // which joints of HalfEdgeMesh::rig move this vertex
 };
 
 // `vertex` is the DESTINATION. The origin is half_edges[prev].vertex.
@@ -45,6 +47,7 @@ struct RenderBuffers {
     std::vector<glm::vec2> uvs;
     std::vector<uint32_t> indices;
     std::vector<int32_t> triangle_material;
+    std::vector<int32_t> source_vertex;
 };
 
 class HalfEdgeMesh {
@@ -53,6 +56,8 @@ public:
     std::vector<HalfEdge> half_edges;
     std::vector<Face> faces;
     MaterialSetPtr materials;   // null when the mesh has none
+
+    RigPtr rig;                 // null when nothing is animated
 
     bool HasTextures() const { return materials && materials->HasTextures(); }
 
@@ -63,6 +68,7 @@ public:
 
     void Clear() {
         materials.reset();
+        rig.reset();
         vertices.clear();
         half_edges.clear();
         faces.clear();
@@ -76,6 +82,18 @@ public:
         v.atomic_number = atomic_number;
         vertices.push_back(v);
         return static_cast<int32_t>(vertices.size()) - 1;
+    }
+
+    // A new vertex at `pos` that keeps the atom and joints of `like`.
+    int32_t AddVertexLike(const glm::vec3& pos, const Vertex& like) {
+        const int32_t v = AddVertex(pos, like.atomic_number);
+        vertices[v].skin = like.skin;
+        return v;
+    }
+
+    void InheritFrom(const HalfEdgeMesh& src) {
+        materials = src.materials;
+        rig = src.rig;
     }
 
     // Returns the new face index, or -1 if the loop is degenerate or out of range.
@@ -331,6 +349,7 @@ public:
                     rb.positions.push_back(vertices[v].position);
                     rb.normals.push_back(normals[h]);
                     rb.uvs.push_back(half_edges[h].uv);
+                    rb.source_vertex.push_back(v);
                     made[v].push_back(idx);
                 }
                 rb.indices.push_back(idx);
@@ -339,8 +358,15 @@ public:
         return rb;
     }
 
-    // Bakes a transform into the vertices; mirroring transforms also flip the winding.
+    // Bakes a transform into the vertices and the skeleton; mirroring transforms also flip the winding.
     void Transform(const glm::mat4& m) {
+        if (rig && std::abs(glm::determinant(m)) > 0.0f) {
+            auto moved = std::make_shared<Rig>(*rig);
+            const glm::mat4 undo = glm::inverse(m);
+            moved->root = m * moved->root;
+            for (auto& j : moved->joints) j.inverse_bind = j.inverse_bind * undo;
+            rig = moved;
+        }
         for (auto& v : vertices) v.position = glm::vec3(m * glm::vec4(v.position, 1.0f));
         if (glm::determinant(glm::mat3(m)) < 0.0f) FlipOrientation();
         else RecomputeNormals();
@@ -362,7 +388,7 @@ public:
 
     void CopyVerticesFrom(const HalfEdgeMesh& src) {
         vertices = src.vertices;
-        materials = src.materials;
+        InheritFrom(src);
         for (auto& v : vertices) v.half_edge = -1;
     }
 
@@ -390,27 +416,45 @@ public:
         vertices = std::move(kept);
     }
 
+    // The mesh as it looks at one moment of an animation (-1 = the skeleton's rest pose).
+    HalfEdgeMesh Posed(int animation, float time) const {
+        HalfEdgeMesh out = *this;
+        if (!rig) return out;
+        const auto joints = rig->JointMatrices(animation, time);
+        for (auto& v : out.vertices) {
+            if (!v.skin.Any()) continue;
+            glm::mat4 m(0.0f);
+            for (int k = 0; k < 4; ++k) if (v.skin.weights[k] > 0.0f && v.skin.joints[k] < joints.size()) m += v.skin.weights[k] * joints[v.skin.joints[k]];
+            v.position = glm::vec3(m * glm::vec4(v.position, 1.0f));
+        }
+        out.RecomputeNormals();
+        return out;
+    }
+
     // Merges vertices at identical positions (as split by UV seams in GLB files). UVs stay per corner.
     void WeldCoincident() {
+        using Key = std::array<uint32_t, 9>;  // position and joints, so parts that move apart stay apart
         struct Hash {
-            size_t operator()(const std::array<uint32_t, 3>& k) const {
+            size_t operator()(const Key& k) const {
                 uint64_t h = 1469598103934665603ull;
                 for (uint32_t x : k) h = (h ^ x) * 1099511628211ull;
                 return static_cast<size_t>(h ^ (h >> 29));
             }
         };
-        std::unordered_map<std::array<uint32_t, 3>, int32_t, Hash> seen;
+        std::unordered_map<Key, int32_t, Hash> seen;
         HalfEdgeMesh out;
-        out.materials = materials;
+        out.InheritFrom(*this);
         std::vector<int32_t> remap(vertices.size());
         for (size_t i = 0; i < vertices.size(); ++i) {
             const glm::vec3 p = vertices[i].position + glm::vec3(0.0f); // -0 -> +0
-            std::array<uint32_t, 3> k{};
+            Key k{};
             std::memcpy(k.data(), &p.x, 4);
             std::memcpy(k.data() + 1, &p.y, 4);
             std::memcpy(k.data() + 2, &p.z, 4);
+            std::memcpy(k.data() + 3, vertices[i].skin.joints.data(), 8);
+            std::memcpy(k.data() + 5, vertices[i].skin.weights.data(), 16);
             auto [it, fresh] = seen.try_emplace(k, static_cast<int32_t>(out.vertices.size()));
-            if (fresh) out.AddVertex(p, vertices[i].atomic_number);
+            if (fresh) out.AddVertexLike(p, vertices[i]);
             remap[i] = it->second;
         }
         for (int32_t f = 0; f < static_cast<int32_t>(faces.size()); ++f) {

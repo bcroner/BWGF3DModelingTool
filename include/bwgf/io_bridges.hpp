@@ -15,10 +15,11 @@ inline std::string LowerExtension(const std::string& path) {
 }
 
 // Chooses the format from the file extension: .bdb, .glb or .obj.
-inline bool LoadMesh(const std::string& path, HalfEdgeMesh& mesh, std::string* error = nullptr) {
+inline bool LoadMesh(const std::string& path, HalfEdgeMesh& mesh, std::string* error = nullptr, std::string* notes = nullptr) {
+    if (notes) notes->clear();
     const auto e = LowerExtension(path);
     if (e == "bdb") return BriansDBBridge::ImportBDB(path, mesh, error);
-    if (e == "glb") return GLBBridge::ImportGLB(path, mesh, error);
+    if (e == "glb") return GLBBridge::ImportGLB(path, mesh, error, notes);
     if (e == "obj") return OBJBridge::ImportOBJ(path, mesh, error);
     if (error) *error = "unknown file type '" + path + "' (use .bdb, .glb or .obj)";
     return false;
