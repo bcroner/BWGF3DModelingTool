@@ -535,13 +535,15 @@ static void TestRebake() {
     CHECK(UnwrapAndRebake(plain).ok && plain.HasUVs());
 
     // A very long tube squeezes one chart beyond float precision; the unwrap has to recover by itself.
-    HalfEdgeMesh tube;
+    std::vector<glm::vec3> points;
+    std::vector<std::vector<int32_t>> polygons = {{7, 6, 5, 4, 3, 2, 1, 0}};  // closed at one end, so it all hangs off the other rim
     for (int i = 0; i <= 200; ++i) for (int k = 0; k < 8; ++k) {
         const float t = 6.2831853f * k / 8;
-        tube.AddVertex({0.05f * std::cos(t), 0.05f * std::sin(t), 0.1f * i});
-        if (i) tube.AddPolygonFace({(i - 1) * 8 + k, (i - 1) * 8 + (k + 1) % 8, i * 8 + (k + 1) % 8, i * 8 + k});
+        points.emplace_back(0.05f * std::cos(t), 0.05f * std::sin(t), 0.1f * i);
+        if (i) polygons.push_back({(i - 1) * 8 + k, (i - 1) * 8 + (k + 1) % 8, i * 8 + (k + 1) % 8, i * 8 + k});
     }
-    tube.Finalize();
+    auto tube = HalfEdgeMesh::Build(points, polygons);
+    CHECK(tube.faces.size() == 1601 && tube.BoundaryEdgeCount() == 8 && tube.EulerCharacteristic() == 1);
     const auto long_one = UnwrapHarmonic(tube);
     CHECK(long_one.ok && long_one.flipped == 0 && long_one.charts > 1);
 
