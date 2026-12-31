@@ -4,7 +4,7 @@
 #include "bwgf/io_bridges.hpp"
 #include "bwgf/picking.hpp"
 #include "bwgf/sculpt_brush.hpp"
-#include "bwgf/uv_unwrap.hpp"
+#include "bwgf/texture_bake.hpp"
 #include "conformal_uv_bdb.hpp"
 #include <functional>
 #include <iostream>
@@ -373,6 +373,174 @@ static void TestMaterials() {
     CHECK(Json::Parse(j.Dump()).Dump() == j.Dump() && j["a"][1].Num() == Json::Parse(j.Dump())["a"][1].Num());
 }
 
+// A box and a bar hinged beside it: two joints under a root, one swinging, the box's face shared between them.
+static HalfEdgeMesh RiggedModel() {
+    auto rig = std::make_shared<Rig>();
+    rig->nodes = Json::Parse(R"([{"name":"Root","children":[1,2]},{"name":"Left","translation":[-0.5,0,0]},{"name":"Right","translation":[0.5,0,0]}])");
+    rig->parents = {-1, 0, 0};
+    rig->roots = {0};
+    for (int j = 1; j <= 2; ++j) rig->joints.push_back({j, glm::translate(glm::mat4(1.0f), {j == 1 ? 0.5f : -0.5f, 0, 0})});
+    PackedAccessor time, turn;
+    time.count = 3; time.type = "SCALAR";
+    time.min = Json::Parse("[0]"); time.max = Json::Parse("[2]");
+    turn.count = 3; turn.type = "VEC4"; turn.width = 4;
+    ByteWriter a, b;
+    for (float t : {0.0f, 1.0f, 2.0f}) a.Put(t);
+    for (float angle : {0.0f, 1.0f, -0.5f}) for (float x : {0.0f, 0.0f, std::sin(angle / 2), std::cos(angle / 2)}) b.Put(x);
+    time.bytes = a.bytes;
+    turn.bytes = b.bytes;
+    rig->data = {time, turn};
+    rig->animations.push_back({"Swing", {{0, 1, "LINEAR"}}, {{0, 1, Rig::Path::Rotation}}});
+    HalfEdgeMesh m = CatmullClarkModifier().Apply(HalfEdgeMesh::CreateBox(2.0f));
+    m.rig = rig;
+    for (auto& v : m.vertices) {
+        const float right = std::clamp(0.5f + 0.5f * v.position.x, 0.0f, 1.0f);
+        v.skin = {{0, 1, 0, 0}, {1.0f - right, right, 0.0f, 0.0f}};
+    }
+    return m;
+}
+
+static float Farthest(const HalfEdgeMesh& a, const HalfEdgeMesh& b) {  // largest distance from a vertex of a to the nearest of b
+    float worst = 0.0f;
+    for (const auto& v : a.vertices) {
+        float best = 1e9f;
+        for (const auto& w : b.vertices) best = std::min(best, glm::length(v.position - w.position));
+        worst = std::max(worst, best);
+    }
+    return worst;
+}
+
+static void TestRig() {
+    const auto m = RiggedModel();
+    CHECK(Farthest(m.Posed(-1, 0), m) < 1e-6f && Farthest(m.Posed(0, 0), m) < 1e-6f);
+    CHECK(Farthest(m.Posed(0, 1.0f), m) > 0.3f);
+    CHECK_NEAR(m.rig->Duration(0), 2.0, 1e-6);
+
+    // Saved and reopened, every moment of the animation is the same.
+    const auto back = GLBBridge::Decode(GLBBridge::Encode(m));
+    CHECK(back.rig && back.rig->joints.size() == 2 && back.rig->animations.size() == 1 && back.rig->animations[0].name == "Swing");
+    CHECK(back.vertices.size() == m.vertices.size() && back.EulerCharacteristic() == 2);
+    for (float t : {0.0f, 0.4f, 1.0f, 1.7f, 5.0f}) CHECK(Farthest(back.Posed(0, t), m.Posed(0, t)) < 1e-5f);
+
+    // Moving, scaling or mirroring the model does the same to its animation.
+    const glm::mat4 place = glm::scale(glm::rotate(glm::translate(glm::mat4(1.0f), {3, 1, -2}), 0.7f, {0, 1, 0}), {-2.0f, 2.0f, 2.0f});
+    auto moved = m;
+    moved.Transform(place);
+    const auto moved_back = GLBBridge::Decode(GLBBridge::Encode(moved));
+    for (float t : {0.0f, 0.6f, 1.5f}) {
+        auto want = m.Posed(0, t);
+        want.rig.reset();
+        want.Transform(place);
+        CHECK(Farthest(moved.Posed(0, t), want) < 1e-4f && Farthest(moved_back.Posed(0, t), want) < 1e-4f);
+    }
+
+    // Every modifier leaves all vertices attached, with weights that add up to one.
+    std::vector<std::unique_ptr<MeshModifier>> mods;
+    mods.push_back(std::make_unique<MirrorModifier>());
+    mods.push_back(std::make_unique<BevelEdgeModifier>());
+    mods.push_back(std::make_unique<CatmullClarkModifier>());
+    mods.push_back(std::make_unique<FairModifier>());
+    mods.push_back(std::make_unique<ExtrudeFaceModifier>());
+    mods.push_back(std::make_unique<UnwrapModifier>());
+    for (const auto& mod : mods) {
+        const auto out = mod->Apply(m);
+        CHECK(out.rig == m.rig);
+        float worst = 0.0f;
+        for (const auto& v : out.vertices) {
+            float sum = 0.0f;
+            for (float w : v.skin.weights) sum += w;
+            worst = std::max(worst, std::abs(sum - 1.0f));
+        }
+        CHECK(worst < 1e-5f);
+    }
+    // Weights that vary linearly stay linear on new vertices.
+    for (const auto& v : BevelEdgeModifier().Apply(HalfEdgeMesh(m)).vertices) {
+        float right = 0.0f;
+        for (int k = 0; k < 4; ++k) if (v.skin.joints[k] == 1) right += v.skin.weights[k];
+        CHECK_NEAR(right, 0.5 + 0.5 * v.position.x, 0.02);
+    }
+    // Mirrored halves follow the joint on their own side.
+    CHECK(m.rig->MirroredJoints(0) == (std::vector<uint16_t>{1, 0}) && m.rig->MirroredJoints(1) == (std::vector<uint16_t>{0, 1}));
+
+    const auto glb = GLBBridge::Encode(m);
+    for (size_t i = 0; i < glb.size(); i += (i < 2500 ? 1 : 13)) for (int bit : {0, 6, 7}) {
+        auto bad = glb;
+        bad[i] ^= static_cast<uint8_t>(1 << bit);
+        try { const auto x = GLBBridge::Decode(bad); CHECK(x.Validate().empty()); x.Posed(0, 0.5f); GLBBridge::Encode(x); }
+        catch (const std::runtime_error&) {}
+    }
+}
+
+static void TestRebake() {
+    // Six faces that share one gradient image, plus a normal map leaning towards +U.
+    Image color{64, 64, {}}, bump{64, 64, {}};
+    for (int y = 0; y < 64; ++y) for (int x = 0; x < 64; ++x) {
+        for (int c : {4 * x, 4 * y, 128, 255}) color.rgba.push_back(static_cast<uint8_t>(c));
+        for (int c : {204, 128, 230, 255}) bump.rgba.push_back(static_cast<uint8_t>(c));
+    }
+    CHECK(DecodeImage(EncodePng(color)).rgba == color.rgba && DecodeImage({1, 2, 3}).Empty());
+    auto set = std::make_shared<MaterialSet>();
+    set->materials = Json::Parse(R"([{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}},"normalTexture":{"index":1,"scale":2}},{"name":"plain"}])");
+    set->textures = Json::Parse(R"([{"source":0},{"source":1}])");
+    set->images = Json::Parse(R"([{"mimeType":"image/png"},{"mimeType":"image/png"}])");
+    set->image_bytes = {EncodePng(color), EncodePng(bump)};
+    HalfEdgeMesh box = HalfEdgeMesh::CreateBox();
+    box.materials = set;
+    for (int f = 0; f < 6; ++f) {
+        box.faces[f].material = f == 5 ? 1 : 0;
+        const glm::vec2 q[4] = {{0.1f, 0.1f}, {0.9f, 0.1f}, {0.9f, 0.9f}, {0.1f, 0.9f}};
+        const auto hs = box.GetFaceHalfEdges(f);
+        for (int k = 0; k < 4; ++k) box.half_edges[hs[k]].uv = q[(k + f) % 4];
+    }
+    auto out = box;
+    const auto r = UnwrapAndRebake(out, 512);
+    CHECK(r.ok && r.flipped == 0 && r.texture_size == 512 && r.sharp > 0.99);
+    CHECK(out.materials != box.materials && out.materials->images.Size() == 2);
+    CHECK(out.materials->materials[0]["normalTexture"]["scale"].Num() == 2.0 && out.materials->materials[1]["name"].string == "plain");
+    CHECK(GLBBridge::Decode(GLBBridge::Encode(out)).HasTextures());
+
+    const auto pick = [](const MaterialSet& s, const char* slot, glm::vec2 uv) {
+        const auto& info = std::string(slot) == "normal" ? s.materials[0]["normalTexture"] : s.materials[0]["pbrMetallicRoughness"]["baseColorTexture"];
+        const Image img = DecodeImage(s.image_bytes[s.textures[info["index"].Index()]["source"].Index()]);
+        detail::TextureUse use;
+        use.image = &img;
+        return use.Sample(use.Map(uv));
+    };
+    const auto lean = [&](const HalfEdgeMesh& m, const std::array<int32_t, 3>& t, const glm::dvec4& c) {  // normal map color -> direction in space
+        std::array<glm::dvec3, 3> p;
+        std::array<glm::dvec2, 3> u;
+        for (int k = 0; k < 3; ++k) { p[k] = m.vertices[m.Origin(t[k])].position; u[k] = m.half_edges[t[k]].uv; }
+        const glm::dvec3 n = m.faces[m.half_edges[t[0]].face].normal;
+        const auto frame = detail::TangentFrame(p, u, n);
+        return glm::normalize(frame[0] * (c.x / 127.5 - 1) + frame[1] * (c.y / 127.5 - 1) + n * (c.z / 127.5 - 1));
+    };
+    const auto tris = box.TriangleCorners();
+    for (const auto& t : tris) {
+        if (box.faces[box.half_edges[t[0]].face].material != 0) continue;
+        glm::vec2 a(0.0f), b(0.0f);
+        const float w[3] = {0.2f, 0.5f, 0.3f};
+        for (int k = 0; k < 3; ++k) { a += w[k] * box.half_edges[t[k]].uv; b += w[k] * out.half_edges[t[k]].uv; }
+        const auto d = glm::abs(pick(*box.materials, "color", a) - pick(*out.materials, "color", b));
+        CHECK(std::max({d.x, d.y, d.z}) < 4.0);
+        CHECK(glm::dot(lean(box, t, pick(*box.materials, "normal", a)), lean(out, t, pick(*out.materials, "normal", b))) > 0.999);
+    }
+
+    // An image that cannot be read leaves the model exactly as it was.
+    auto broken = std::make_shared<MaterialSet>(*set);
+    broken->image_bytes[1] = {1, 2, 3};
+    auto same = box;
+    same.materials = broken;
+    CHECK(!UnwrapAndRebake(same).ok && same.materials == broken && same.half_edges[3].uv == box.half_edges[3].uv);
+    auto plain = HalfEdgeMesh::CreateTorus();
+    CHECK(UnwrapAndRebake(plain).ok && plain.HasUVs());
+
+    // Flat patches stay valid on every shape.
+    for (auto [name, m] : Shapes()) {
+        const auto p = UnwrapHarmonic(m, {true});
+        CHECK(p.ok && p.flipped == 0 && m.Validate().empty());
+    }
+}
+
 static void TestJsonAndServer() {
     const auto j = Json::Parse(R"( {"a":[1,-2.5e1,{"b":"x\"\\\u00e9\ud83d\ude00"}],"t":true,"n":null} )");
     CHECK(j["a"].Size() == 3 && j["a"][1].Num() == -25.0 && j["a"][2]["b"].string == "x\"\\\xc3\xa9\xf0\x9f\x98\x80");
@@ -443,6 +611,8 @@ int main() {
     TestUnwrap();
     TestFiles();
     TestMaterials();
+    TestRig();
+    TestRebake();
     TestJsonAndServer();
     TestDocument();
     TestPicking();

@@ -27,6 +27,7 @@ Add `-DBWGF_BUILD_GUI=OFF` to build only the command line and core. If you have 
 - **Model**: six starting shapes; move, rotate and scale the object, a vertex, an edge or a face; extrude, inset and delete faces.
 - **Modifiers**: mirror, bevel, Catmull-Clark subdivision, fairing, extrude and UV unwrap, in a stack you can reorder, switch off or apply.
 - **Sculpt**: clay, smooth, inflate, grab, flatten and pinch brushes, with X/Y/Z symmetry.
+- **Animation**: play the animations in a `.glb`.
 - **DDG**: implicit cotangent fairing, harmonic UV unwrapping, and mean or Gaussian curvature shading.
 - **Generate**: text to 3D through a running BriansAssetGenerator `bag-server`.
 
@@ -77,18 +78,22 @@ bwgf::SaveMesh(mesh, "part.bdb");
 
 | Format | Kept | Not kept |
 |---|---|---|
-| `.bdb` (BDB1, type `0x0044`) | Polygons, per-corner UVs, atomic numbers | Materials |
-| `.glb` | Triangles, normals, UVs, materials, textures | Skeletons, animation, vertex colors, extra UV sets |
+| `.bdb` (BDB1, type `0x0044`) | Polygons, per-corner UVs, atomic numbers | Materials, animation |
+| `.glb` | Triangles, normals, UVs, materials, textures, skeletons, animation | Vertex colors, morph targets, extra UV sets |
 | `.obj` | Polygons, per-corner UVs | Materials, groups |
 
 The byte layout of BDB1 is documented in [`include/bwgf/bdb_bridge.hpp`](include/bwgf/bdb_bridge.hpp). This tool adds two optional sections, for corner UVs and polygons, after the data the other projects read, so their loaders ignore them.
 
 GLB materials and image files are kept exactly as loaded, through every modifier and sculpt stroke. The window shows base color; other maps are saved but not drawn.
 
+Skeletons and animations are kept too. New vertices blend the bones of the ones around them, and moving, scaling or mirroring the model does the same to its animation. Choose an animation under "Animation" to preview it; choose "None" to edit. On export, everything animated becomes one mesh with one skin, using up to four bones per vertex.
+
+Unwrapping a textured model repaints every texture onto the new layout, normal maps included. The surface is split into nearly flat patches so that textures stay sharp. The new images are larger, so the file grows.
+
 ## Limits
 
-- Unwrapping gives a model new UVs, which would scramble its textures, so remove its materials first.
-- Harmonic unwrapping never flips a triangle, but it does not preserve area: long, thin parts come out small in the UV layout.
+- Repainting resamples the images, so fine detail softens slightly. The tool reports how much of the surface keeps at least half its detail. It needs PNG or JPEG textures stored inside the file.
+- Unwrapping an untextured model favours few seams over even scale: long, thin parts come out small in the UV layout.
 - Bevel works on every edge at once.
 - Sculpting does not add detail by itself. Use "Subdivide base mesh" first.
 

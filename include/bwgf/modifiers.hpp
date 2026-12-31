@@ -44,11 +44,13 @@ public:
         HalfEdgeMesh out;
         out.CopyVerticesFrom(half);
         std::vector<int32_t> twin_of(half.vertices.size());
+        const auto other_side = half.rig ? half.rig->MirroredJoints(axis) : std::vector<uint16_t>{};
         for (size_t i = 0; i < half.vertices.size(); ++i) {
             glm::vec3 p = half.vertices[i].position;
             if (p[axis] == 0.0f) { twin_of[i] = static_cast<int32_t>(i); continue; }
             p[axis] = -p[axis];
-            twin_of[i] = out.AddVertex(p, half.vertices[i].atomic_number);
+            twin_of[i] = out.AddVertexLike(p, half.vertices[i]);
+            for (auto& j : out.vertices[twin_of[i]].skin.joints) if (j < other_side.size()) j = other_side[j];
         }
         for (int32_t f = 0; f < static_cast<int32_t>(half.faces.size()); ++f) {
             auto loop = half.GetFaceVertices(f);
@@ -88,6 +90,11 @@ private:
                         glm::vec3 x = glm::mix(p, q, p[axis] / (p[axis] - q[axis]));
                         x[axis] = 0.0f;
                         it->second = out.AddVertex(x);
+                        const float t = p[axis] / (p[axis] - q[axis]);
+                        SkinWeights::Blend skin;
+                        skin.Add(m.vertices[key.first].skin, 1.0f - t);
+                        skin.Add(m.vertices[key.second].skin, t);
+                        out.vertices[it->second].skin = skin.Result();
                     }
                     keep.push_back(it->second);
                     keep_uv.push_back(glm::mix(uv[i], uv[j], a / (a - b)));
@@ -119,9 +126,8 @@ public:
         const glm::vec3 offset = input.faces[target_face].normal * distance;
         std::vector<int32_t> cap;
         for (int32_t v : base) {
-            cap.push_back(out.AddVertex(
-                glm::mix(input.vertices[v].position, center, std::clamp(inset, 0.0f, 0.95f)) + offset,
-                input.vertices[v].atomic_number));
+            cap.push_back(out.AddVertexLike(
+                glm::mix(input.vertices[v].position, center, std::clamp(inset, 0.0f, 0.95f)) + offset, input.vertices[v]));
         }
         for (int32_t f = 0; f < static_cast<int32_t>(input.faces.size()); ++f) {
             if (f == target_face) out.AddPolygonFace(cap, uv, input.faces[f].material);
@@ -148,7 +154,7 @@ public:
         const float t = std::clamp(width, 0.01f, 0.45f);
         const auto& H = input.half_edges;
         HalfEdgeMesh out;
-        out.materials = input.materials;
+        out.InheritFrom(input);
         std::vector<int32_t> corner(H.size(), -1);  // half-edge -> inset vertex at its origin
         std::vector<glm::vec2> inset_uv(H.size());
 
@@ -163,7 +169,14 @@ public:
                 const auto& o = input.vertices[input.Origin(h)];
                 const glm::vec3 p = o.position + along_next * (input.vertices[H[h].vertex].position - o.position)
                                     + along_prev * (input.vertices[input.Origin(prev)].position - o.position);
-                corner[h] = out.AddVertex(p, o.atomic_number);
+                corner[h] = out.AddVertexLike(p, o);
+                if (input.rig) {
+                    SkinWeights::Blend skin;
+                    skin.Add(o.skin, 1.0f - along_next - along_prev);
+                    skin.Add(input.vertices[H[h].vertex].skin, along_next);
+                    skin.Add(input.vertices[input.Origin(prev)].skin, along_prev);
+                    out.vertices[corner[h]].skin = skin.Result();
+                }
                 loop.push_back(corner[h]);
                 inset_uv[h] = H[h].uv + along_next * (H[H[h].next].uv - H[h].uv) + along_prev * (H[prev].uv - H[h].uv);
                 uv.push_back(inset_uv[h]);
@@ -222,7 +235,7 @@ private:
         const auto& H = m.half_edges;
         const size_t nv = m.vertices.size(), nf = m.faces.size();
         HalfEdgeMesh out;
-        out.materials = m.materials;
+        out.InheritFrom(m);
         std::vector<glm::vec3> centroid(nf);
         for (size_t f = 0; f < nf; ++f) centroid[f] = m.GetFaceCentroid(static_cast<int32_t>(f));
 
@@ -247,16 +260,28 @@ private:
                 const float n = static_cast<float>(valence[v]);
                 p = (face_sum[v] / n + 2.0f * edge_sum[v] / n + (n - 3.0f) * p) / n;
             }
-            out.AddVertex(p, m.vertices[v].atomic_number);
+            out.AddVertexLike(p, m.vertices[v]);
         }
         std::vector<int32_t> face_pt(nf), edge_pt(H.size(), -1);
-        for (size_t f = 0; f < nf; ++f) face_pt[f] = out.AddVertex(centroid[f]);
+        for (size_t f = 0; f < nf; ++f) {
+            face_pt[f] = out.AddVertex(centroid[f]);
+            if (!m.rig) continue;
+            SkinWeights::Blend skin;
+            for (int32_t v : m.GetFaceVertices(static_cast<int32_t>(f))) skin.Add(m.vertices[v].skin, 1.0f);
+            out.vertices[face_pt[f]].skin = skin.Result();
+        }
         for (int32_t h = 0; h < static_cast<int32_t>(H.size()); ++h) {
             if (edge_pt[h] >= 0) continue;
             const int32_t t = H[h].twin;
             const glm::vec3 ends = m.vertices[m.Origin(h)].position + m.vertices[H[h].vertex].position;
             edge_pt[h] = out.AddVertex(t >= 0 ? 0.25f * (ends + centroid[H[h].face] + centroid[H[t].face]) : 0.5f * ends);
             if (t >= 0) edge_pt[t] = edge_pt[h];
+            if (m.rig) {
+                SkinWeights::Blend skin;
+                skin.Add(m.vertices[m.Origin(h)].skin, 0.5f);
+                skin.Add(m.vertices[H[h].vertex].skin, 0.5f);
+                out.vertices[edge_pt[h]].skin = skin.Result();
+            }
         }
         for (int32_t f = 0; f < static_cast<int32_t>(nf); ++f) {
             glm::vec2 mid(0.0f);
@@ -286,6 +311,7 @@ public:
     }
 };
 
+// Skips textured models, whose textures would have to be repainted on every edit; see UnwrapAndRebake().
 // Place last: modifiers that add faces after an unwrap can only stretch the UVs they were given.
 class UnwrapModifier : public ClonableModifier<UnwrapModifier> {
 public:
