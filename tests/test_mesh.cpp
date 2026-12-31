@@ -1,0 +1,359 @@
+#include "bdb_crystal_loader.hpp"
+#include "bwgf/bag_client.hpp"
+#include "bwgf/document.hpp"
+#include "bwgf/io_bridges.hpp"
+#include "bwgf/picking.hpp"
+#include "bwgf/sculpt_brush.hpp"
+#include "bwgf/uv_unwrap.hpp"
+#include "conformal_uv_bdb.hpp"
+#include <functional>
+#include <iostream>
+
+using namespace bwgf;
+
+// Not assert(): that compiles to nothing in Release builds.
+static int g_checks = 0, g_failures = 0;
+#define CHECK(x) do { ++g_checks; if (!(x)) { ++g_failures; std::cerr << __FILE__ << ':' << __LINE__ << ": " #x "\n"; } } while (0)
+#define CHECK_NEAR(a, b, tol) do { ++g_checks; const double x_ = (a), y_ = (b); if (!(std::abs(x_ - y_) <= (tol))) { \
+    ++g_failures; std::cerr << __FILE__ << ':' << __LINE__ << ": " #a " = " << x_ << ", expected " << y_ << '\n'; } } while (0)
+
+static bool Throws(const std::function<void()>& f) {
+    try { f(); } catch (const std::runtime_error&) { return true; }
+    return false;
+}
+
+static std::vector<std::pair<const char*, HalfEdgeMesh>> Shapes() {
+    return {{"box", HalfEdgeMesh::CreateBox()}, {"sphere", HalfEdgeMesh::CreateIcosphere(1.0f, 3)},
+            {"cylinder", HalfEdgeMesh::CreateCylinder()}, {"cone", HalfEdgeMesh::CreateCylinder(0.5f, 1.0f, 24, 0.0f)},
+            {"torus", HalfEdgeMesh::CreateTorus()}, {"grid", HalfEdgeMesh::CreateGrid()}};
+}
+
+static HalfEdgeMesh Tetrahedron() {
+    return HalfEdgeMesh::Build({{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}}, {{0, 2, 1}, {0, 3, 2}, {0, 1, 3}, {1, 2, 3}});
+}
+
+static void TestPrimitives() {
+    for (const auto& [name, m] : Shapes()) {
+        CHECK(m.Validate().empty());
+        const bool grid = std::string(name) == "grid", torus = std::string(name) == "torus";
+        CHECK(m.IsClosed() == !grid);
+        CHECK(m.EulerCharacteristic() == (torus ? 0 : grid ? 1 : 2));
+        if (!grid) CHECK(m.Volume() > 0.0);  // faces point outward
+        CHECK_NEAR(ComputeCurvature(m).total_angle_defect, 2.0 * kPi * m.EulerCharacteristic(), 1e-4);  // Gauss-Bonnet
+    }
+    const auto box = HalfEdgeMesh::CreateBox(1.0f);
+    CHECK(box.vertices.size() == 8 && box.faces.size() == 6 && box.half_edges.size() == 24 && box.EdgeCount() == 12);
+    CHECK_NEAR(box.Volume(), 1.0, 1e-6);
+    CHECK_NEAR(box.SurfaceArea(), 6.0, 1e-6);
+    CHECK(HalfEdgeMesh::CreateGrid().faces[0].normal.y > 0.99f);
+    // A polygon with more than 64 corners is walked completely.
+    CHECK(HalfEdgeMesh::CreateCylinder(1, 1, 200).GetFaceVertices(0).size() == 200);
+}
+
+static void TestTopology() {
+    HalfEdgeMesh m;
+    for (int i = 0; i < 5; ++i) m.AddVertex({float(i), float(i * i), 0});
+    CHECK(m.AddPolygonFace({0, 1}) == -1);
+    CHECK(m.AddPolygonFace({0, 1, 1}) == -1);
+    CHECK(m.AddPolygonFace({0, 1, 9}) == -1);
+    m.AddPolygonFace({0, 1, 2});
+    m.AddPolygonFace({1, 0, 3});
+    m.AddPolygonFace({1, 0, 4});  // third face on one edge
+    CHECK(m.LinkTwins() == 1);
+    CHECK(m.Validate().empty());
+
+    auto box = HalfEdgeMesh::CreateBox();
+    box.DeleteFace(2);
+    CHECK(box.faces.size() == 5 && box.BoundaryEdgeCount() == 4 && box.EulerCharacteristic() == 1 && box.Validate().empty());
+    auto flipped = HalfEdgeMesh::CreateBox();
+    flipped.Transform(glm::scale(glm::mat4(1.0f), glm::vec3(-2, 1, 1)));
+    CHECK_NEAR(flipped.Volume(), 2.0, 1e-5);  // still outward after a mirroring transform
+}
+
+static void TestShadingNormals() {
+    CHECK(HalfEdgeMesh::CreateBox().BuildRenderBuffers().positions.size() == 24);  // hard edges stay hard
+    const auto sphere = HalfEdgeMesh::CreateIcosphere(1.0f, 3);
+    CHECK(sphere.BuildRenderBuffers().positions.size() == sphere.vertices.size());  // smooth stays shared
+}
+
+static void TestCurvature() {
+    const auto s = HalfEdgeMesh::CreateIcosphere(2.0f, 4);
+    const auto c = ComputeCurvature(s);
+    double h = 0, k = 0, a = 0;
+    for (size_t i = 0; i < c.mean.size(); ++i) { h += c.mean[i] * c.dual_area[i]; k += c.gaussian[i] * c.dual_area[i]; a += c.dual_area[i]; }
+    CHECK_NEAR(h / a, 0.5, 0.01);   // 1/r
+    CHECK_NEAR(k / a, 0.25, 0.01);  // 1/r^2
+}
+
+static void TestFairing() {
+    auto m = HalfEdgeMesh::CreateIcosphere(1.0f, 4);
+    for (size_t i = 0; i < m.vertices.size(); ++i) m.vertices[i].position *= 1.0f + 0.05f * std::sin(37.0f * float(i));
+    auto roughness = [](const HalfEdgeMesh& x) {
+        double mean = 0, var = 0;
+        for (const auto& v : x.vertices) mean += glm::length(v.position);
+        mean /= double(x.vertices.size());
+        for (const auto& v : x.vertices) var += std::pow(glm::length(v.position) - mean, 2);
+        return std::sqrt(var / double(x.vertices.size()));
+    };
+    const double r0 = roughness(m), v0 = m.Volume();
+    CHECK(FairImplicit(m, {10.0f, 1, true, true}));
+    CHECK(roughness(m) < 0.25 * r0);
+    CHECK_NEAR(m.Volume() / v0, 1.0, 1e-4);
+    CHECK(FairImplicit(m, {1e5f, 3, true, true}) && m.Validate().empty());  // stable at any strength
+
+    auto g = HalfEdgeMesh::CreateGrid(2.0f, 10);
+    g.vertices[60].position.y = 1.0f;
+    const glm::vec3 rim = g.vertices[0].position;
+    CHECK(FairImplicit(g, {1e6f, 3, true, true}));
+    CHECK(g.vertices[0].position == rim);
+    CHECK_NEAR(g.vertices[60].position.y, 0.0, 0.01);
+}
+
+static void TestModifiers() {
+    for (const auto& [name, m] : Shapes()) {
+        const int64_t chi = m.EulerCharacteristic();
+        for (float w : {0.05f, 0.3f}) {
+            BevelEdgeModifier b;
+            b.width = w;
+            const auto out = b.Apply(m);
+            CHECK(out.Validate().empty() && out.IsClosed() == m.IsClosed() && out.EulerCharacteristic() == chi);
+            if (m.IsClosed()) CHECK(out.Volume() > 0.4 * m.Volume() && out.Volume() < m.Volume());
+        }
+        CatmullClarkModifier cc;
+        cc.levels = 2;
+        const auto s = cc.Apply(m);
+        CHECK(s.Validate().empty() && s.IsClosed() == m.IsClosed() && s.EulerCharacteristic() == chi);
+        CHECK(s.faces.size() == m.half_edges.size() * 4);
+        for (int f = 0; f < 3; ++f) {
+            ExtrudeFaceModifier e;
+            e.target_face = f;
+            const auto x = e.Apply(m);
+            CHECK(x.Validate().empty() && x.IsClosed() == m.IsClosed() && x.EulerCharacteristic() == chi);
+            if (m.IsClosed()) CHECK(x.Volume() > m.Volume());
+        }
+    }
+    // Bevel: 6 faces + 12 edge strips + 8 corners, every face still parallel to its original.
+    BevelEdgeModifier bevel;
+    bevel.width = 0.25f;
+    const auto b = bevel.Apply(HalfEdgeMesh::CreateBox());
+    CHECK(b.faces.size() == 26);
+    const auto box = HalfEdgeMesh::CreateBox();
+    for (int f = 0; f < 6; ++f) {
+        CHECK_NEAR(glm::dot(b.faces[f].normal, box.faces[f].normal), 1.0, 1e-5);
+        const auto v = b.GetFaceVertices(f), o = box.GetFaceVertices(f);
+        CHECK_NEAR(std::abs(glm::dot(glm::normalize(b.vertices[v[1]].position - b.vertices[v[0]].position),
+                                     box.vertices[o[1]].position - box.vertices[o[0]].position)), 1.0, 1e-5);  // not twisted
+    }
+    ExtrudeFaceModifier ex;
+    ex.target_face = 0;
+    ex.distance = 0.5f;
+    CHECK_NEAR(ex.Apply(box).Volume(), 1.5, 1e-6);
+
+    for (int axis = 0; axis < 3; ++axis) {
+        MirrorModifier mir;
+        mir.axis = axis;
+        const auto same = mir.Apply(box);  // a centred box is cut and mirrored back to itself
+        CHECK(same.IsClosed() && same.Validate().empty());
+        CHECK_NEAR(same.Volume(), 1.0, 1e-6);
+        auto shifted = HalfEdgeMesh::CreateBox();
+        glm::vec3 d(0.0f);
+        d[axis] = 0.5f;  // one face lies in the mirror plane
+        shifted.Transform(glm::translate(glm::mat4(1.0f), d));
+        const auto two = mir.Apply(shifted);
+        CHECK(two.IsClosed() && two.EulerCharacteristic() == 2);
+        CHECK_NEAR(two.Volume(), 2.0, 1e-6);
+        const auto t = mir.Apply(HalfEdgeMesh::CreateIcosphere(1.0f, 3));
+        CHECK(t.IsClosed() && t.Validate().empty() && t.EulerCharacteristic() == 2);
+    }
+}
+
+static void TestSculpt() {
+    for (int k = 0; k < 6; ++k) {
+        auto m = HalfEdgeMesh::CreateIcosphere(1.0f, 4);
+        SculptSettings cfg;
+        cfg.brush = static_cast<BrushType>(k);
+        cfg.radius = 0.5f;
+        cfg.mirror_x = cfg.mirror_y = true;
+        const glm::vec3 hit = glm::normalize(glm::vec3(0.1f, 0.4f, 1.0f));
+        CHECK(SculptEngine::ApplyStroke(m, hit, hit, {0.1f, 0.05f, 0.1f}, cfg));
+        CHECK(m.Validate().empty());
+        // Every vertex still has its mirror image, even where the mirrored dabs overlap.
+        double worst = 0;
+        for (const auto& v : m.vertices) {
+            double best = 1e9;
+            for (const auto& w : m.vertices) best = std::min(best, double(glm::length(w.position - v.position * glm::vec3(-1, 1, 1))));
+            worst = std::max(worst, best);
+        }
+        CHECK(worst < 1e-4);
+    }
+    auto grid = HalfEdgeMesh::CreateGrid(2.0f, 8);
+    SculptSettings cfg;
+    cfg.strength = 0.1f;
+    SculptEngine::ApplyStroke(grid, {0, 0, 0}, {0, 1, 0}, {}, cfg);
+    CHECK_NEAR(grid.vertices[40].position.y, 0.1, 1e-6);  // on the mirror plane: applied once, not twice
+    CHECK(!SculptEngine::ApplyStroke(grid, {50, 0, 0}, {0, 1, 0}, {}, cfg));
+}
+
+static void TestUnwrap() {
+    auto shapes = Shapes();
+    shapes.emplace_back("tetrahedron", Tetrahedron());
+    auto open = HalfEdgeMesh::CreateTorus();
+    open.DeleteFace(5);
+    open.DeleteFace(200);
+    shapes.emplace_back("torus with two holes", open);
+    HalfEdgeMesh pair;  // two separate pieces
+    for (float x : {0.0f, 3.0f}) {
+        const auto s = HalfEdgeMesh::CreateIcosphere(1.0f, 2);
+        const auto base = static_cast<int32_t>(pair.vertices.size());
+        for (const auto& v : s.vertices) pair.AddVertex(v.position + glm::vec3(x, 0, 0));
+        for (int f = 0; f < int(s.faces.size()); ++f) { auto l = s.GetFaceVertices(f); for (auto& v : l) v += base; pair.AddPolygonFace(l); }
+    }
+    pair.Finalize();
+    shapes.emplace_back("two spheres", pair);
+    for (auto& [name, m] : shapes) {
+        const auto r = UnwrapHarmonic(m);
+        if (!r.ok || r.flipped) std::cerr << name << ": " << r.message << ' ' << r.flipped << " flipped\n";
+        CHECK(r.ok);
+        CHECK(r.flipped == 0);
+        CHECK(r.charts == (std::string(name) == "two spheres" ? 2 : 1));
+        CHECK((r.seam_edges == 0) == (std::string(name) == "grid"));
+        for (const auto& h : m.half_edges) CHECK(h.uv.x >= 0 && h.uv.x <= 1 && h.uv.y >= 0 && h.uv.y <= 1);
+        // GLB splits the seams and welds them again without opening the surface.
+        const auto back = GLBBridge::Decode(GLBBridge::Encode(m));
+        CHECK(back.vertices.size() == m.vertices.size() && back.EulerCharacteristic() == m.EulerCharacteristic() && back.HasUVs());
+    }
+}
+
+static void TestFiles() {
+    const std::string dir = std::filesystem::temp_directory_path().string() + "/bwgf_test_" + std::to_string(std::random_device{}());
+    std::filesystem::create_directory(dir);
+    for (auto [name, m] : Shapes()) {
+        UnwrapHarmonic(m);
+        m.vertices[1].atomic_number = 48;
+        for (const char* ext : {"bdb", "glb", "obj"}) {
+            const std::string p = dir + "/" + name + "." + ext;
+            std::string error;
+            HalfEdgeMesh b;
+            CHECK(SaveMesh(m, p, &error) && LoadMesh(p, b, &error));
+            CHECK(b.Validate().empty() && b.vertices.size() == m.vertices.size());
+            CHECK(b.EulerCharacteristic() == m.EulerCharacteristic());
+            CHECK_NEAR(b.SurfaceArea(), m.SurfaceArea(), 1e-4);
+            if (std::string(ext) == "glb") { CHECK(b.faces.size() == m.Triangles().size()); continue; }
+            CHECK(b.faces.size() == m.faces.size());  // polygons survive
+            float worst_uv = 0, worst_p = 0;
+            for (size_t h = 0; h < m.half_edges.size(); ++h) worst_uv = std::max(worst_uv, glm::length(b.half_edges[h].uv - m.half_edges[h].uv));
+            for (size_t v = 0; v < m.vertices.size(); ++v) worst_p = std::max(worst_p, glm::length(b.vertices[v].position - m.vertices[v].position));
+            CHECK(worst_uv == 0.0f && worst_p < 1e-6f);
+            if (std::string(ext) == "bdb") CHECK(b.vertices[1].atomic_number == 48 && b.vertices[0].atomic_number == 0);
+        }
+    }
+    // The header layout the sibling projects read.
+    const auto tet = BriansDBBridge::Encode(Tetrahedron());
+    CHECK(tet.size() == 44 + 4 * 12 + 4 * 12 + 6 * 12);
+    CHECK(std::memcmp(tet.data(), "BDB1\x44\x00\x03\x00", 8) == 0);
+    // The plain-struct exporter's output is accepted by the plain-struct importer.
+    modeler::SculptMesh sm{{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}}, {{0, 2, 1}, {0, 3, 2}, {0, 1, 3}, {1, 2, 3}}};
+    const auto uv = modeler::ConformalUvAndBdbExporter::unwrap_harmonic_uv(sm);
+    WriteFileBytes(dir + "/sculpt.bdb", modeler::ConformalUvAndBdbExporter::export_bdb_asset(sm, uv));
+    const auto loaded = modeler::BdbManifoldImporter::load_bdb_file(dir + "/sculpt.bdb");
+    CHECK(loaded.vertices.size() == 4 && loaded.faces.size() == 4 && loaded.bbox_max[2] == 1.0f);
+
+    // Every truncation is refused, and no single corrupted byte crashes or yields a broken mesh.
+    auto box = HalfEdgeMesh::CreateBox();
+    UnwrapHarmonic(box);
+    const auto bdb = BriansDBBridge::Encode(box), glb = GLBBridge::Encode(box);
+    for (size_t n = 0; n < bdb.size(); ++n) CHECK(Throws([&] { BriansDBBridge::Decode({bdb.begin(), bdb.begin() + long(n)}); }));
+    for (size_t n = 0; n < glb.size(); ++n) CHECK(Throws([&] { GLBBridge::Decode({glb.begin(), glb.begin() + long(n)}); }));
+    for (const auto* src : {&bdb, &glb}) {
+        for (size_t i = 0; i < src->size(); ++i) for (int bit : {0, 6, 7}) {
+            auto bad = *src;
+            bad[i] ^= static_cast<uint8_t>(1 << bit);
+            try { CHECK((src == &bdb ? BriansDBBridge::Decode(bad) : GLBBridge::Decode(bad)).Validate().empty()); }
+            catch (const std::runtime_error&) {}
+        }
+    }
+    CHECK(Throws([] { OBJBridge::Decode("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 4\n"); }));
+    CHECK(Throws([] { OBJBridge::Decode("f 1 2 3\n"); }));
+    CHECK(OBJBridge::Decode("v 0 0 0\r\nv 1 0 0\r\nv 0 1 0\r\nvt 0 0\r\nf -3/1/ -2//5 -1\r\n").faces.size() == 1);
+    HalfEdgeMesh keep = box;
+    std::string error;
+    CHECK(!LoadMesh(dir + "/missing.bdb", keep, &error) && !error.empty() && keep.faces.size() == 6);
+    CHECK(!SaveMesh(box, dir + "/model.xyz", &error));
+    std::filesystem::remove_all(dir);
+}
+
+static void TestJsonAndServer() {
+    const auto j = Json::Parse(R"( {"a":[1,-2.5e1,{"b":"x\"\\\u00e9\ud83d\ude00"}],"t":true,"n":null} )");
+    CHECK(j["a"].Size() == 3 && j["a"][1].Num() == -25.0 && j["a"][2]["b"].string == "x\"\\\xc3\xa9\xf0\x9f\x98\x80");
+    CHECK(!j["missing"]["deeper"][4]);
+    for (const char* bad : {"", "{", "[1,]", "{\"a\" 1}", "nan", "\"\\x\"", "1 2"}) CHECK(Throws([&] { Json::Parse(bad); }));
+    const std::string odd = "a \"b\" \\ $(id) `id` 'q'\n\x01";
+    CHECK(Json::Parse(Json::Quote(odd)).string == odd);
+    CHECK(BagServerClient::IsPlainHttpUrl(BagServerClient::kDefaultUrl) && BagServerClient::IsPlainHttpUrl("https://host.example/bag"));
+    for (const char* bad : {"", "http://", "ftp://x", "http://x\" ; touch /tmp/x ; \"", "http://$(id)", "http://a b"}) {
+        CHECK(!BagServerClient::IsPlainHttpUrl(bad));
+    }
+}
+
+static void TestDocument() {
+    ModifierStack uv;
+    uv.modifiers.push_back(std::make_unique<BevelEdgeModifier>());
+    uv.modifiers.push_back(std::make_unique<UnwrapModifier>());
+    const auto unwrapped = uv.Evaluate(HalfEdgeMesh::CreateBox());
+    for (const auto& t : unwrapped.TriangleCorners()) {
+        const glm::vec2 p = unwrapped.half_edges[t[0]].uv, q = unwrapped.half_edges[t[1]].uv, r = unwrapped.half_edges[t[2]].uv;
+        CHECK((q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x) > 0.0f);
+    }
+    Document d;
+    d.base = HalfEdgeMesh::CreateBox();
+    History h(d);
+    d.stack.modifiers.push_back(std::make_unique<CatmullClarkModifier>());
+    h.Commit(d);
+    d.stack.modifiers.push_back(std::make_unique<BevelEdgeModifier>());
+    d.transform = glm::scale(glm::mat4(1.0f), glm::vec3(2.0f));
+    h.Commit(d);
+    const auto full = d.Evaluate();
+    CHECK_NEAR(d.Baked().Volume(), 8.0 * full.Volume(), 1e-4);
+    Document applied = d;
+    applied.ApplyThrough(0);
+    CHECK(applied.stack.modifiers.size() == 1 && applied.Evaluate().faces.size() == full.faces.size());
+    CHECK(h.Undo(d) && d.stack.modifiers.size() == 1 && d.transform == glm::mat4(1.0f));
+    CHECK(h.Undo(d) && d.stack.modifiers.empty() && !h.Undo(d));
+    CHECK(h.Redo(d) && h.Redo(d) && d.stack.modifiers.size() == 2 && !h.Redo(d));
+    static_cast<CatmullClarkModifier&>(*d.stack.modifiers[0]).levels = 4;  // history must not share modifiers
+    h.Undo(d);
+    CHECK(static_cast<CatmullClarkModifier&>(*d.stack.modifiers[0]).levels == 1);
+}
+
+static void TestPicking() {
+    OrbitCamera cam;
+    cam.yaw = cam.pitch = 0.0f;  // looking down -Z
+    const auto box = HalfEdgeMesh::CreateBox(2.0f);
+    const glm::mat4 v = cam.ViewMatrix(), p = cam.ProjMatrix(1.5f);
+    const auto hit = PickFace(box, MakeRay({0.0f, 0.0f}, v, p, glm::mat4(1.0f)));
+    CHECK(hit.face == 0);
+    CHECK_NEAR(hit.position.z, 1.0, 1e-4);
+    const Ray corner = MakeRay({0.3f, 0.5f}, v, p, glm::mat4(1.0f));
+    CHECK(PickVertex(box, corner) == 2);
+    CHECK(PickEdge(box, MakeRay({0.0f, 0.5f}, v, p, glm::mat4(1.0f))) == 2);
+    CHECK(PickFace(box, MakeRay({0.95f, 0.95f}, v, p, glm::mat4(1.0f))).face == -1);
+    CHECK(PickVertex(box, MakeRay({0.95f, 0.95f}, v, p, glm::mat4(1.0f))) == -1);
+    CHECK(PickFace(box, MakeRay({0, 0}, v, p, glm::translate(glm::mat4(1.0f), glm::vec3(9, 0, 0)))).face == -1);
+}
+
+int main() {
+    TestPrimitives();
+    TestTopology();
+    TestShadingNormals();
+    TestCurvature();
+    TestFairing();
+    TestModifiers();
+    TestSculpt();
+    TestUnwrap();
+    TestFiles();
+    TestJsonAndServer();
+    TestDocument();
+    TestPicking();
+    std::cout << g_checks - g_failures << " of " << g_checks << " checks passed\n";
+    return g_failures ? 1 : 0;
+}

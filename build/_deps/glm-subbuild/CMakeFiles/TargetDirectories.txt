@@ -1,3 +1,0 @@
-/Users/briancroner/Documents/GitHub/BWGF3DModelingTool/build/_deps/glm-subbuild/CMakeFiles/glm-populate.dir
-/Users/briancroner/Documents/GitHub/BWGF3DModelingTool/build/_deps/glm-subbuild/CMakeFiles/edit_cache.dir
-/Users/briancroner/Documents/GitHub/BWGF3DModelingTool/build/_deps/glm-subbuild/CMakeFiles/rebuild_cache.dir

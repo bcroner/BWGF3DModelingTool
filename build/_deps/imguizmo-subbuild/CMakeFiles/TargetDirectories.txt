@@ -1,3 +1,0 @@
-/Users/briancroner/Documents/GitHub/BWGF3DModelingTool/build/_deps/imguizmo-subbuild/CMakeFiles/imguizmo-populate.dir
-/Users/briancroner/Documents/GitHub/BWGF3DModelingTool/build/_deps/imguizmo-subbuild/CMakeFiles/edit_cache.dir
-/Users/briancroner/Documents/GitHub/BWGF3DModelingTool/build/_deps/imguizmo-subbuild/CMakeFiles/rebuild_cache.dir

@@ -1,156 +1,177 @@
 #pragma once
-#include "bwgf/half_edge_mesh.hpp"
+// OpenGL 2.1 viewport: runs on every desktop, including macOS, without a GL loader.
+#include "bwgf/ddg.hpp"
+#include "bwgf/picking.hpp"
 #include <GLFW/glfw3.h>
-#include <glm/glm.hpp>
-#include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
-#include <algorithm>
-#include <limits>
-#include <cmath>
 
 namespace bwgf {
 
-enum class SelectMode { Object = 0, Vertex = 1, Edge = 2, Face = 3 };
+enum class ShadeMode { Smooth = 0, Flat, MeanCurvature, GaussianCurvature };
 
-struct OrbitCamera {
-    float yaw = 0.78f;
-    float pitch = 0.52f;
-    float distance = 4.5f;
-    glm::vec3 target{0.0f};
-
-    glm::vec3 Position() const {
-        return target + glm::vec3(
-            distance * std::cos(pitch) * std::sin(yaw),
-            distance * std::sin(pitch),
-            distance * std::cos(pitch) * std::cos(yaw)
-        );
+// Triangles and edges prepared once per change to the mesh, then drawn every frame.
+class ViewportMesh {
+public:
+    void Update(const HalfEdgeMesh& m, ShadeMode mode) {
+        tri_pos_.clear();
+        tri_normal_.clear();
+        tri_color_.clear();
+        lines_.clear();
+        std::vector<glm::vec3> color;
+        if (mode == ShadeMode::MeanCurvature || mode == ShadeMode::GaussianCurvature) color = CurvatureColors(m, mode);
+        const auto normals = m.CornerNormals();
+        for (const auto& c : m.TriangleCorners()) {
+            for (int32_t h : c) {
+                const int32_t v = m.Origin(h);
+                tri_pos_.push_back(m.vertices[v].position);
+                tri_normal_.push_back(mode == ShadeMode::Flat ? m.faces[m.half_edges[h].face].normal : normals[h]);
+                tri_color_.push_back(color.empty() ? glm::vec3(0.62f, 0.67f, 0.75f) : color[v]);
+            }
+        }
+        for (int32_t h = 0; h < static_cast<int32_t>(m.half_edges.size()); ++h) {
+            if (m.half_edges[h].twin > h) continue;
+            lines_.push_back(m.vertices[m.Origin(h)].position);
+            lines_.push_back(m.vertices[m.half_edges[h].vertex].position);
+        }
     }
 
-    glm::mat4 ViewMatrix() const {
-        return glm::lookAt(Position(), target, glm::vec3(0.0f, 1.0f, 0.0f));
+    void Draw(bool wireframe) const {
+        if (tri_pos_.empty()) return;
+        glEnable(GL_LIGHTING);
+        glEnable(GL_COLOR_MATERIAL);
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(1.0f, 1.0f);
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glEnableClientState(GL_NORMAL_ARRAY);
+        glEnableClientState(GL_COLOR_ARRAY);
+        glVertexPointer(3, GL_FLOAT, 0, tri_pos_.data());
+        glNormalPointer(GL_FLOAT, 0, tri_normal_.data());
+        glColorPointer(3, GL_FLOAT, 0, tri_color_.data());
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(tri_pos_.size()));
+        glDisableClientState(GL_COLOR_ARRAY);
+        glDisableClientState(GL_NORMAL_ARRAY);
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        glDisable(GL_LIGHTING);
+        if (wireframe) {
+            glLineWidth(1.0f);
+            glColor4f(0.05f, 0.06f, 0.08f, 0.55f);
+            glVertexPointer(3, GL_FLOAT, 0, lines_.data());
+            glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(lines_.size()));
+        }
+        glDisableClientState(GL_VERTEX_ARRAY);
     }
 
-    glm::mat4 ProjMatrix(float aspect) const {
-        return glm::perspective(glm::radians(45.0f), aspect, 0.05f, 200.0f);
+private:
+    // Blue = negative (saddle or hollow), white = flat, red = positive; scaled to the 95th percentile.
+    static std::vector<glm::vec3> CurvatureColors(const HalfEdgeMesh& m, ShadeMode mode) {
+        const Curvature c = ComputeCurvature(m);
+        const auto& k = mode == ShadeMode::MeanCurvature ? c.mean : c.gaussian;
+        std::vector<double> mag;
+        for (double x : k) mag.push_back(std::abs(x));
+        double scale = 1.0;
+        if (!mag.empty()) {
+            const auto p = mag.begin() + static_cast<std::ptrdiff_t>(mag.size() * 95 / 100);
+            std::nth_element(mag.begin(), p, mag.end());
+            scale = std::max(*p, 1e-9);
+        }
+        std::vector<glm::vec3> out;
+        for (double x : k) {
+            const float t = static_cast<float>(std::clamp(x / scale, -1.0, 1.0));
+            const glm::vec3 white(0.93f), hot(0.85f, 0.20f, 0.15f), cold(0.15f, 0.35f, 0.85f);
+            out.push_back(glm::mix(white, t > 0 ? hot : cold, std::abs(t)));
+        }
+        return out;
     }
+
+    std::vector<glm::vec3> tri_pos_, tri_normal_, tri_color_, lines_;
 };
 
-inline bool RayTriangleIntersect(const glm::vec3& orig, const glm::vec3& dir,
-                                 const glm::vec3& v0, const glm::vec3& v1, const glm::vec3& v2,
-                                 float& t_out) {
-    glm::vec3 e1 = v1 - v0;
-    glm::vec3 e2 = v2 - v0;
-    glm::vec3 h = glm::cross(dir, e2);
-    float a = glm::dot(e1, h);
-    if (std::abs(a) < 1e-6f) return false;
-    float f = 1.0f / a;
-    glm::vec3 s = orig - v0;
-    float u = f * glm::dot(s, h);
-    if (u < 0.0f || u > 1.0f) return false;
-    glm::vec3 q = glm::cross(s, e1);
-    float v = f * glm::dot(dir, q);
-    if (v < 0.0f || u + v > 1.0f) return false;
-    float t = f * glm::dot(e2, q);
-    if (t > 1e-4f) { t_out = t; return true; }
-    return false;
-}
+inline void BeginViewport(int width, int height, const glm::mat4& view, const glm::mat4& proj, float grid_unit) {
+    glViewport(0, 0, width, height);
+    glClearColor(0.13f, 0.14f, 0.16f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_NORMALIZE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glShadeModel(GL_SMOOTH);
 
-inline float RayPointDistSq(const glm::vec3& orig, const glm::vec3& dir, const glm::vec3& p) {
-    glm::vec3 w = p - orig;
-    float t = std::max(0.0f, glm::dot(w, dir));
-    glm::vec3 closest = orig + dir * t;
-    return glm::dot(p - closest, p - closest);
-}
+    // Lights are fixed to the camera, so every side of the model stays readable.
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    const float key_dir[] = {0.4f, 0.7f, 0.8f, 0.0f}, key[] = {0.72f, 0.72f, 0.72f, 1.0f};
+    const float fill_dir[] = {-0.8f, -0.2f, 0.4f, 0.0f}, fill[] = {0.20f, 0.22f, 0.26f, 1.0f};
+    const float ambient[] = {0.26f, 0.26f, 0.28f, 1.0f};
+    glLightModelfv(GL_LIGHT_MODEL_AMBIENT, ambient);
+    glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, GL_TRUE);
+    glEnable(GL_LIGHT0);
+    glLightfv(GL_LIGHT0, GL_POSITION, key_dir);
+    glLightfv(GL_LIGHT0, GL_DIFFUSE, key);
+    glEnable(GL_LIGHT1);
+    glLightfv(GL_LIGHT1, GL_POSITION, fill_dir);
+    glLightfv(GL_LIGHT1, GL_DIFFUSE, fill);
+    glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
 
-inline void RenderViewportScene(const HalfEdgeMesh& eval_mesh,
-                                const HalfEdgeMesh& base_mesh,
-                                const glm::mat4& object_xform,
-                                const glm::mat4& view,
-                                const glm::mat4& proj,
-                                SelectMode select_mode,
-                                int32_t selected_vertex,
-                                int32_t selected_edge,
-                                int32_t selected_face) {
     glMatrixMode(GL_PROJECTION);
     glLoadMatrixf(glm::value_ptr(proj));
     glMatrixMode(GL_MODELVIEW);
     glLoadMatrixf(glm::value_ptr(view));
 
-    // Ground Grid
+    glLineWidth(1.0f);
     glBegin(GL_LINES);
-    glColor3f(0.24f, 0.26f, 0.30f);
+    const float r = 10.0f * grid_unit;
     for (int i = -10; i <= 10; ++i) {
-        glVertex3f(static_cast<float>(i), 0.0f, -10.0f);
-        glVertex3f(static_cast<float>(i), 0.0f,  10.0f);
-        glVertex3f(-10.0f, 0.0f, static_cast<float>(i));
-        glVertex3f( 10.0f, 0.0f, static_cast<float>(i));
+        const float x = grid_unit * static_cast<float>(i);
+        if (i == 0) glColor3f(0.25f, 0.38f, 0.62f); else glColor3f(0.23f, 0.25f, 0.29f);
+        glVertex3f(x, 0.0f, -r); glVertex3f(x, 0.0f, r);
+        if (i == 0) glColor3f(0.60f, 0.27f, 0.27f);
+        glVertex3f(-r, 0.0f, x); glVertex3f(r, 0.0f, x);
     }
     glEnd();
+}
 
-    glPushMatrix();
-    glMultMatrixf(glm::value_ptr(object_xform));
-
-    // Shaded Polygons
-    glm::vec3 light_dir = glm::normalize(glm::vec3(0.5f, 1.0f, 0.7f));
-    glBegin(GL_TRIANGLES);
-    for (int32_t f = 0; f < static_cast<int32_t>(eval_mesh.faces.size()); ++f) {
-        auto fv = eval_mesh.GetFaceVertices(f);
-        glm::vec3 n = eval_mesh.faces[f].normal;
-        float diff = std::max(0.22f, glm::dot(n, light_dir));
-        if (select_mode == SelectMode::Face && f == selected_face) {
-            glColor3f(1.0f, 0.55f, 0.15f);
-        } else {
-            glColor3f(0.45f * diff + 0.15f, 0.52f * diff + 0.18f, 0.65f * diff + 0.22f);
-        }
-        for (size_t i = 1; i + 1 < fv.size(); ++i) {
-            for (size_t k : {size_t(0), i, i + 1}) {
-                const auto& p = eval_mesh.vertices[fv[k]].position;
-                glVertex3f(p.x, p.y, p.z);
-            }
-        }
-    }
-    glEnd();
-
-    // Wireframe Overlay
-    auto rb = eval_mesh.BuildRenderBuffers();
-    glLineWidth(1.2f);
-    glBegin(GL_LINES);
-    glColor3f(0.08f, 0.09f, 0.11f);
-    for (size_t i = 0; i + 5 < rb.wireframe_pts.size(); i += 6) {
-        glVertex3f(rb.wireframe_pts[i], rb.wireframe_pts[i + 1], rb.wireframe_pts[i + 2]);
-        glVertex3f(rb.wireframe_pts[i + 3], rb.wireframe_pts[i + 4], rb.wireframe_pts[i + 5]);
-    }
-    glEnd();
-
-    // Highlight Selected Edge
-    if (select_mode == SelectMode::Edge && selected_edge >= 0 &&
-        selected_edge < static_cast<int32_t>(base_mesh.half_edges.size())) {
-        int32_t u = base_mesh.half_edges[base_mesh.half_edges[selected_edge].prev].vertex;
-        int32_t v = base_mesh.half_edges[selected_edge].vertex;
-        glLineWidth(3.5f);
-        glBegin(GL_LINES);
-        glColor3f(1.0f, 0.8f, 0.1f);
-        glVertex3fv(glm::value_ptr(base_mesh.vertices[u].position));
-        glVertex3fv(glm::value_ptr(base_mesh.vertices[v].position));
-        glEnd();
-    }
-
-    // Highlight Vertices in Sub-Element Modes
-    if (select_mode != SelectMode::Object) {
-        glPointSize(7.0f);
+inline void DrawSelection(const HalfEdgeMesh& m, SelectMode mode, int32_t selected) {
+    if (mode == SelectMode::Object) return;
+    if (mode == SelectMode::Vertex) {
+        glPointSize(5.0f);
+        glColor3f(0.2f, 0.85f, 1.0f);
         glBegin(GL_POINTS);
-        for (int32_t i = 0; i < static_cast<int32_t>(base_mesh.vertices.size()); ++i) {
-            if (select_mode == SelectMode::Vertex && i == selected_vertex) {
-                glColor3f(1.0f, 0.8f, 0.1f);
-            } else {
-                glColor3f(0.2f, 0.85f, 1.0f);
-            }
-            glVertex3fv(glm::value_ptr(base_mesh.vertices[i].position));
-        }
+        for (const auto& v : m.vertices) glVertex3fv(glm::value_ptr(v.position));
         glEnd();
     }
+    const auto sel = SelectedVertices(m, mode, selected);
+    if (sel.empty()) return;
+    glDisable(GL_DEPTH_TEST);
+    if (mode == SelectMode::Face) {
+        glColor4f(1.0f, 0.55f, 0.15f, 0.45f);
+        glBegin(GL_TRIANGLE_FAN);
+        for (int32_t v : sel) glVertex3fv(glm::value_ptr(m.vertices[v].position));
+        glEnd();
+    }
+    glColor3f(1.0f, 0.75f, 0.15f);
+    glLineWidth(3.0f);
+    glPointSize(10.0f);
+    glBegin(mode == SelectMode::Vertex ? GL_POINTS : GL_LINE_LOOP);
+    for (int32_t v : sel) glVertex3fv(glm::value_ptr(m.vertices[v].position));
+    glEnd();
+    glEnable(GL_DEPTH_TEST);
+}
 
-    glPopMatrix();
+inline void DrawBrushRing(const glm::vec3& center, const glm::vec3& normal, float radius) {
+    const glm::vec3 a = glm::normalize(glm::cross(normal, std::abs(normal.y) < 0.9f ? glm::vec3(0, 1, 0) : glm::vec3(1, 0, 0)));
+    const glm::vec3 b = glm::cross(normal, a);
+    glDisable(GL_DEPTH_TEST);
+    glLineWidth(1.5f);
+    glColor3f(1.0f, 0.75f, 0.2f);
+    glBegin(GL_LINE_LOOP);
+    for (int i = 0; i < 48; ++i) {
+        const float t = 6.28318530718f * static_cast<float>(i) / 48.0f;
+        glVertex3fv(glm::value_ptr(center + radius * (std::cos(t) * a + std::sin(t) * b)));
+    }
+    glEnd();
+    glEnable(GL_DEPTH_TEST);
 }
 
 } // namespace bwgf
