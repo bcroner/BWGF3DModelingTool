@@ -1,19 +1,17 @@
 #pragma once
 #include "bwgf/half_edge_mesh.hpp"
-#include <glm/glm.hpp>
-#include <vector>
-#include <cmath>
-#include <algorithm>
 
 namespace bwgf {
 
-enum class BrushType { Clay = 0, Smooth = 1, Inflate = 2, Grab = 3 };
+enum class BrushType { Clay = 0, Smooth, Inflate, Grab, Flatten, Pinch };
+inline constexpr const char* kBrushNames[] = {"Clay", "Smooth", "Inflate", "Grab", "Flatten", "Pinch"};
 
 struct SculptSettings {
     bool enabled = false;
     BrushType brush = BrushType::Clay;
-    float radius = 0.45f;
-    float strength = 0.08f;
+    float radius = 0.35f;
+    float strength = 0.03f;
+    bool invert = false;        // carve instead of build (Clay, Inflate, Pinch)
     bool mirror_x = true;
     bool mirror_y = false;
     bool mirror_z = false;
@@ -23,92 +21,91 @@ class SculptEngine {
 public:
     static float Falloff(float dist, float radius) {
         if (dist >= radius || radius <= 1e-6f) return 0.0f;
-        float t = 1.0f - (dist / radius);
-        return t * t * (3.0f - 2.0f * t); // Smoothstep falloff
+        const float t = 1.0f - dist / radius;
+        return t * t * (3.0f - 2.0f * t);
     }
 
-    static std::vector<std::vector<int32_t>> BuildAdjacency(const HalfEdgeMesh& mesh) {
-        std::vector<std::vector<int32_t>> adj(mesh.vertices.size());
-        for (const auto& he : mesh.half_edges) {
-            if (he.prev < 0 || he.vertex < 0) continue;
-            int32_t u = mesh.half_edges[he.prev].vertex;
-            int32_t v = he.vertex;
-            adj[u].push_back(v);
-            adj[v].push_back(u);
-        }
-        return adj;
-    }
-
-    static bool ApplyStroke(HalfEdgeMesh& mesh,
-                            const glm::vec3& hit_pos,
-                            const glm::vec3& hit_normal,
-                            const glm::vec3& drag_delta,
-                            const SculptSettings& cfg) {
-        if (mesh.vertices.empty()) return false;
-
-        std::vector<glm::vec3> centers = {hit_pos};
-        std::vector<glm::vec3> normals = {hit_normal};
-        std::vector<glm::vec3> deltas  = {drag_delta};
-
-        auto add_mirror = [&](int axis) {
-            size_t n = centers.size();
-            for (size_t i = 0; i < n; ++i) {
-                glm::vec3 c = centers[i]; c[axis] = -c[axis];
-                glm::vec3 nm = normals[i]; nm[axis] = -nm[axis];
-                glm::vec3 dl = deltas[i]; dl[axis] = -dl[axis];
-                centers.push_back(c);
-                normals.push_back(nm);
-                deltas.push_back(dl);
-            }
-        };
-
-        if (cfg.mirror_x) add_mirror(0);
-        if (cfg.mirror_y) add_mirror(1);
-        if (cfg.mirror_z) add_mirror(2);
-
-        std::vector<std::vector<int32_t>> adj;
-        std::vector<glm::vec3> orig_positions;
-        if (cfg.brush == BrushType::Smooth) {
-            adj = BuildAdjacency(mesh);
-            orig_positions.resize(mesh.vertices.size());
-            for (size_t i = 0; i < mesh.vertices.size(); ++i) {
-                orig_positions[i] = mesh.vertices[i].position;
+    // Applies one dab, plus its mirror images. Every displacement is computed from the positions before
+    // the dab, and overlapping images are blended, so results are symmetric and do not double at the seam.
+    static bool ApplyStroke(HalfEdgeMesh& mesh, const glm::vec3& hit_pos, const glm::vec3& hit_normal,
+                            const glm::vec3& drag_delta, const SculptSettings& cfg) {
+        struct Dab { glm::vec3 c, n, d; };
+        std::vector<Dab> dabs{{hit_pos, hit_normal, drag_delta}};
+        const bool mirror[3] = {cfg.mirror_x, cfg.mirror_y, cfg.mirror_z};
+        for (int axis = 0; axis < 3; ++axis) {
+            if (!mirror[axis]) continue;
+            for (size_t i = 0, n = dabs.size(); i < n; ++i) {
+                Dab m = dabs[i];
+                m.c[axis] = -m.c[axis];
+                m.n[axis] = -m.n[axis];
+                m.d[axis] = -m.d[axis];
+                dabs.push_back(m);
             }
         }
 
-        bool modified = false;
-        for (size_t s = 0; s < centers.size(); ++s) {
-            const glm::vec3& c = centers[s];
-            const glm::vec3& n = normals[s];
-            const glm::vec3& d = deltas[s];
-
-            for (size_t i = 0; i < mesh.vertices.size(); ++i) {
-                float dist = glm::length(mesh.vertices[i].position - c);
-                float w = Falloff(dist, cfg.radius);
+        const size_t nv = mesh.vertices.size();
+        std::vector<float> weight(dabs.size() * nv, 0.0f);
+        std::vector<glm::vec3> plane(dabs.size(), glm::vec3(0.0f));
+        bool touched = false;
+        for (size_t s = 0; s < dabs.size(); ++s) {
+            float total = 0.0f;
+            for (size_t i = 0; i < nv; ++i) {
+                const float w = Falloff(glm::length(mesh.vertices[i].position - dabs[s].c), cfg.radius);
                 if (w <= 0.0f) continue;
+                weight[s * nv + i] = w;
+                plane[s] += w * mesh.vertices[i].position;
+                total += w;
+                touched = true;
+            }
+            if (total > 0.0f) plane[s] /= total;
+        }
+        if (!touched) return false;
 
-                modified = true;
-                float weight = w * cfg.strength;
-
-                if (cfg.brush == BrushType::Clay) {
-                    mesh.vertices[i].position += n * weight;
-                } else if (cfg.brush == BrushType::Inflate) {
-                    mesh.vertices[i].position += mesh.vertices[i].normal * weight;
-                } else if (cfg.brush == BrushType::Grab) {
-                    mesh.vertices[i].position += d * w;
-                } else if (cfg.brush == BrushType::Smooth && !adj[i].empty()) {
-                    glm::vec3 avg(0.0f);
-                    for (int32_t nb : adj[i]) avg += orig_positions[nb];
-                    avg /= static_cast<float>(adj[i].size());
-                    mesh.vertices[i].position = glm::mix(mesh.vertices[i].position, avg, std::clamp(weight * 2.5f, 0.0f, 1.0f));
-                }
+        std::vector<glm::vec3> ring;
+        std::vector<int> ring_n;
+        if (cfg.brush == BrushType::Smooth) {
+            ring.assign(nv, glm::vec3(0.0f));
+            ring_n.assign(nv, 0);
+            for (int32_t h = 0; h < static_cast<int32_t>(mesh.half_edges.size()); ++h) {
+                const int32_t a = mesh.Origin(h), b = mesh.half_edges[h].vertex;
+                ring[a] += mesh.vertices[b].position;
+                ++ring_n[a];
+                if (mesh.half_edges[h].twin < 0) { ring[b] += mesh.vertices[a].position; ++ring_n[b]; }
             }
         }
 
-        if (modified) {
-            mesh.RecomputeNormals();
+        const float sign = cfg.invert ? -1.0f : 1.0f;
+        const float blend = std::clamp(cfg.strength * 2.5f, 0.0f, 1.0f);
+        std::vector<glm::vec3> move(nv, glm::vec3(0.0f));
+        for (size_t i = 0; i < nv; ++i) {
+            const glm::vec3 p = mesh.vertices[i].position;
+            float sum = 0.0f, peak = 0.0f;
+            for (size_t s = 0; s < dabs.size(); ++s) {
+                const float w = weight[s * nv + i];
+                if (w <= 0.0f) continue;
+                const Dab& b = dabs[s];
+                glm::vec3 d(0.0f);
+                switch (cfg.brush) {
+                    case BrushType::Clay:    d = b.n * (cfg.strength * sign); break;
+                    case BrushType::Inflate: d = mesh.vertices[i].normal * (cfg.strength * sign); break;
+                    case BrushType::Grab:    d = b.d; break;
+                    case BrushType::Smooth:  if (ring_n[i]) d = (ring[i] / static_cast<float>(ring_n[i]) - p) * blend; break;
+                    case BrushType::Flatten: d = b.n * (glm::dot(plane[s] - p, b.n) * blend); break;
+                    case BrushType::Pinch: {
+                        const glm::vec3 to = b.c - p;
+                        d = (to - b.n * glm::dot(to, b.n)) * (0.5f * blend * sign);
+                        break;
+                    }
+                }
+                move[i] += w * d;
+                sum += w;
+                peak = std::max(peak, w);
+            }
+            if (sum > 0.0f) move[i] *= peak / sum;
         }
-        return modified;
+        for (size_t i = 0; i < nv; ++i) mesh.vertices[i].position += move[i];
+        mesh.RecomputeNormals();
+        return true;
     }
 };
 

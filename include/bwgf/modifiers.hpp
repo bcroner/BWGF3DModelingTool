@@ -1,9 +1,10 @@
 #pragma once
+#include "bwgf/ddg.hpp"
 #include "bwgf/half_edge_mesh.hpp"
+#include "bwgf/uv_unwrap.hpp"
 #include <memory>
 #include <string>
 #include <vector>
-#include <unordered_map>
 
 namespace bwgf {
 
@@ -13,49 +14,93 @@ public:
     virtual ~MeshModifier() = default;
     virtual std::string Name() const = 0;
     virtual HalfEdgeMesh Apply(const HalfEdgeMesh& input) const = 0;
+    virtual std::unique_ptr<MeshModifier> Clone() const = 0;
 };
 
-class MirrorModifier : public MeshModifier {
+template <class Derived>
+class ClonableModifier : public MeshModifier {
 public:
-    int axis = 0; // 0=X, 1=Y, 2=Z
-    float merge_threshold = 0.001f;
+    std::unique_ptr<MeshModifier> Clone() const override {
+        return std::make_unique<Derived>(static_cast<const Derived&>(*this));
+    }
+};
+
+class MirrorModifier : public ClonableModifier<MirrorModifier> {
+public:
+    int axis = 0;                   // 0=X, 1=Y, 2=Z
+    float merge_threshold = 0.001f; // vertices this close to the plane are snapped and shared
+    bool bisect = true;             // drop what lies on the negative side before mirroring
 
     std::string Name() const override { return "Mirror"; }
 
     HalfEdgeMesh Apply(const HalfEdgeMesh& input) const override {
         if (!enabled) return input;
-        HalfEdgeMesh out = input;
-        int32_t orig_v_count = static_cast<int32_t>(input.vertices.size());
-        std::vector<int32_t> mirror_map(orig_v_count, -1);
-
-        for (int32_t i = 0; i < orig_v_count; ++i) {
-            glm::vec3 p = input.vertices[i].position;
-            if (std::abs(p[axis]) <= merge_threshold) {
-                out.vertices[i].position[axis] = 0.0f;
-                mirror_map[i] = i;
-            } else {
-                p[axis] = -p[axis];
-                mirror_map[i] = out.AddVertex(p, input.vertices[i].uv);
-            }
+        HalfEdgeMesh half = input;
+        for (auto& v : half.vertices) {
+            if (std::abs(v.position[axis]) <= merge_threshold) v.position[axis] = 0.0f;
         }
+        if (bisect) half = ClipPositive(half);
 
-        for (int32_t f = 0; f < static_cast<int32_t>(input.faces.size()); ++f) {
-            auto fv = input.GetFaceVertices(f);
-            std::vector<int32_t> rev_loop;
-            rev_loop.reserve(fv.size());
-            for (auto it = fv.rbegin(); it != fv.rend(); ++it) {
-                rev_loop.push_back(mirror_map[*it]);
-            }
-            out.AddPolygonFace(rev_loop);
+        HalfEdgeMesh out;
+        out.CopyVerticesFrom(half);
+        std::vector<int32_t> twin_of(half.vertices.size());
+        for (size_t i = 0; i < half.vertices.size(); ++i) {
+            glm::vec3 p = half.vertices[i].position;
+            if (p[axis] == 0.0f) { twin_of[i] = static_cast<int32_t>(i); continue; }
+            p[axis] = -p[axis];
+            twin_of[i] = out.AddVertex(p, half.vertices[i].atomic_number);
         }
+        for (int32_t f = 0; f < static_cast<int32_t>(half.faces.size()); ++f) {
+            auto loop = half.GetFaceVertices(f);
+            auto uv = half.GetFaceUVs(f);
+            // A face lying in the mirror plane would become an internal double wall.
+            if (std::all_of(loop.begin(), loop.end(), [&](int32_t v) { return twin_of[v] == v; })) continue;
+            out.AddPolygonFace(loop, uv);
+            for (auto& v : loop) v = twin_of[v];
+            std::reverse(loop.begin(), loop.end());
+            std::reverse(uv.begin(), uv.end());
+            out.AddPolygonFace(loop, uv);
+        }
+        out.RemoveUnusedVertices();
+        out.Finalize();
+        return out;
+    }
 
-        out.LinkTwins();
-        out.RecomputeNormals();
+private:
+    HalfEdgeMesh ClipPositive(const HalfEdgeMesh& m) const {
+        HalfEdgeMesh out;
+        out.CopyVerticesFrom(m);
+        std::map<std::pair<int32_t, int32_t>, int32_t> split;
+        for (int32_t f = 0; f < static_cast<int32_t>(m.faces.size()); ++f) {
+            const auto loop = m.GetFaceVertices(f);
+            const auto uv = m.GetFaceUVs(f);
+            std::vector<int32_t> keep;
+            std::vector<glm::vec2> keep_uv;
+            for (size_t i = 0; i < loop.size(); ++i) {
+                const size_t j = (i + 1) % loop.size();
+                const float a = m.vertices[loop[i]].position[axis], b = m.vertices[loop[j]].position[axis];
+                if (a >= 0.0f) { keep.push_back(loop[i]); keep_uv.push_back(uv[i]); }
+                if ((a > 0.0f && b < 0.0f) || (a < 0.0f && b > 0.0f)) {
+                    const auto key = std::minmax(loop[i], loop[j]);
+                    auto [it, fresh] = split.try_emplace({key.first, key.second}, -1);
+                    if (fresh) {
+                        const glm::vec3 p = m.vertices[key.first].position, q = m.vertices[key.second].position;
+                        glm::vec3 x = glm::mix(p, q, p[axis] / (p[axis] - q[axis]));
+                        x[axis] = 0.0f;
+                        it->second = out.AddVertex(x);
+                    }
+                    keep.push_back(it->second);
+                    keep_uv.push_back(glm::mix(uv[i], uv[j], a / (a - b)));
+                }
+            }
+            out.AddPolygonFace(keep, keep_uv);
+        }
+        out.RemoveUnusedVertices();
         return out;
     }
 };
 
-class ExtrudeFaceModifier : public MeshModifier {
+class ExtrudeFaceModifier : public ClonableModifier<ExtrudeFaceModifier> {
 public:
     int32_t target_face = 0;
     float distance = 0.5f;
@@ -63,216 +108,205 @@ public:
 
     std::string Name() const override { return "Extrude Face"; }
 
+    // The extruded cap keeps the index `target_face`.
     HalfEdgeMesh Apply(const HalfEdgeMesh& input) const override {
-        if (!enabled || target_face < 0 || target_face >= static_cast<int32_t>(input.faces.size())) {
-            return input;
-        }
+        if (!enabled || target_face < 0 || target_face >= static_cast<int32_t>(input.faces.size())) return input;
         HalfEdgeMesh out;
-        for (const auto& v : input.vertices) out.AddVertex(v.position, v.uv);
-
-        auto fv = input.GetFaceVertices(target_face);
-        glm::vec3 normal = input.faces[target_face].normal;
-        glm::vec3 center = input.GetFaceCentroid(target_face);
-
-        std::vector<int32_t> top_loop;
-        for (int32_t vi : fv) {
-            glm::vec3 pos = input.vertices[vi].position;
-            pos = glm::mix(pos, center, std::clamp(inset, 0.0f, 0.95f)) + normal * distance;
-            top_loop.push_back(out.AddVertex(pos, input.vertices[vi].uv));
+        out.CopyVerticesFrom(input);
+        const auto base = input.GetFaceVertices(target_face);
+        const auto uv = input.GetFaceUVs(target_face);
+        const glm::vec3 center = input.GetFaceCentroid(target_face);
+        const glm::vec3 offset = input.faces[target_face].normal * distance;
+        std::vector<int32_t> cap;
+        for (int32_t v : base) {
+            cap.push_back(out.AddVertex(
+                glm::mix(input.vertices[v].position, center, std::clamp(inset, 0.0f, 0.95f)) + offset,
+                input.vertices[v].atomic_number));
         }
-
         for (int32_t f = 0; f < static_cast<int32_t>(input.faces.size()); ++f) {
-            if (f == target_face) continue;
-            out.AddPolygonFace(input.GetFaceVertices(f));
+            if (f == target_face) out.AddPolygonFace(cap, uv);
+            else out.AddPolygonFace(input.GetFaceVertices(f), input.GetFaceUVs(f));
         }
-
-        out.AddPolygonFace(top_loop);
-        size_t n = fv.size();
-        for (size_t i = 0; i < n; ++i) {
-            size_t next = (i + 1) % n;
-            out.AddPolygonFace({fv[i], fv[next], top_loop[next], top_loop[i]});
+        for (size_t i = 0; i < base.size(); ++i) {
+            const size_t j = (i + 1) % base.size();
+            out.AddPolygonFace({base[i], base[j], cap[j], cap[i]}, {uv[i], uv[j], uv[j], uv[i]});
         }
-
-        out.LinkTwins();
-        out.RecomputeNormals();
+        out.Finalize();
         return out;
     }
 };
 
-class BevelEdgeModifier : public MeshModifier {
+class BevelEdgeModifier : public ClonableModifier<BevelEdgeModifier> {
 public:
-    float width = 0.12f;
+    float width = 0.12f;  // fraction of each edge's length, 0.01 .. 0.45
 
     std::string Name() const override { return "Bevel All Edges"; }
 
     HalfEdgeMesh Apply(const HalfEdgeMesh& input) const override {
         if (!enabled || width <= 1e-5f) return input;
+        const float t = std::clamp(width, 0.01f, 0.45f);
+        const auto& H = input.half_edges;
         HalfEdgeMesh out;
-        float t = std::clamp(width, 0.01f, 0.45f);
+        std::vector<int32_t> corner(H.size(), -1);  // half-edge -> inset vertex at its origin
 
-        std::vector<std::vector<int32_t>> face_corner_verts(input.faces.size());
-        std::unordered_map<int32_t, int32_t> he_to_new_v;
-
+        // Each face shrinks away from its interior edges; open boundary edges stay where they are.
         for (int32_t f = 0; f < static_cast<int32_t>(input.faces.size()); ++f) {
-            int32_t start = input.faces[f].half_edge;
-            int32_t curr = start;
-            do {
-                int32_t v0 = input.half_edges[input.half_edges[curr].prev].vertex;
-                int32_t v1 = input.half_edges[curr].vertex;
-                glm::vec3 p = glm::mix(input.vertices[v0].position, input.vertices[v1].position, t);
-                int32_t nv = out.AddVertex(p, input.vertices[v0].uv);
-                face_corner_verts[f].push_back(nv);
-                he_to_new_v[curr] = nv;
-                curr = input.half_edges[curr].next;
-            } while (curr != start);
-            out.AddPolygonFace(face_corner_verts[f]);
-        }
-
-        // Edge bevel quads
-        for (int32_t he = 0; he < static_cast<int32_t>(input.half_edges.size()); ++he) {
-            int32_t twin = input.half_edges[he].twin;
-            if (twin > he) {
-                int32_t he_next = input.half_edges[he].next;
-                int32_t twin_next = input.half_edges[twin].next;
-                out.AddPolygonFace({
-                    he_to_new_v[he],
-                    he_to_new_v[he_next],
-                    he_to_new_v[twin],
-                    he_to_new_v[twin_next]
-                });
+            std::vector<int32_t> loop;
+            std::vector<glm::vec2> uv;
+            for (int32_t h : input.GetFaceHalfEdges(f)) {
+                const int32_t prev = H[h].prev;
+                const float along_next = H[prev].twin >= 0 ? t : 0.0f;
+                const float along_prev = H[h].twin >= 0 ? t : 0.0f;
+                const auto& o = input.vertices[input.Origin(h)];
+                const glm::vec3 p = o.position + along_next * (input.vertices[H[h].vertex].position - o.position)
+                                    + along_prev * (input.vertices[input.Origin(prev)].position - o.position);
+                corner[h] = out.AddVertex(p, o.atomic_number);
+                loop.push_back(corner[h]);
+                uv.push_back(H[h].uv + along_next * (H[H[h].next].uv - H[h].uv) + along_prev * (H[prev].uv - H[h].uv));
             }
+            out.AddPolygonFace(loop, uv);
         }
-
-        // Vertex corner faces
-        for (int32_t v = 0; v < static_cast<int32_t>(input.vertices.size()); ++v) {
-            int32_t start = input.vertices[v].half_edge;
-            if (start < 0) continue;
-            std::vector<int32_t> corner_loop;
-            int32_t curr = start;
-            bool closed = true;
-            do {
-                corner_loop.push_back(he_to_new_v[curr]);
-                int32_t prev_he = input.half_edges[curr].prev;
-                if (input.half_edges[prev_he].twin < 0) { closed = false; break; }
-                curr = input.half_edges[prev_he].twin;
-            } while (curr != start && corner_loop.size() < 32);
-
-            if (closed && corner_loop.size() >= 3) {
-                std::reverse(corner_loop.begin(), corner_loop.end());
-                out.AddPolygonFace(corner_loop);
+        // One strip per interior edge.
+        for (int32_t h = 0; h < static_cast<int32_t>(H.size()); ++h) {
+            const int32_t w = H[h].twin;
+            if (w <= h) continue;
+            const int32_t hn = H[h].next, wn = H[w].next;
+            out.AddPolygonFace({corner[hn], corner[h], corner[wn], corner[w]}, {H[hn].uv, H[h].uv, H[wn].uv, H[w].uv});
+        }
+        // One cap per fan of faces around each original vertex.
+        std::vector<char> done(H.size(), 0);
+        for (int32_t s = 0; s < static_cast<int32_t>(H.size()); ++s) {
+            if (done[s]) continue;
+            int32_t start = s;
+            while (H[start].twin >= 0) {  // rewind to the open end, if there is one
+                start = H[H[start].twin].next;
+                if (start == s) break;
             }
+            std::vector<int32_t> loop;
+            std::vector<glm::vec2> uv;
+            int32_t h = start;
+            do {
+                done[h] = 1;
+                loop.push_back(corner[h]);
+                uv.push_back(H[h].uv);
+                h = H[H[h].prev].twin;
+            } while (h >= 0 && h != start);
+            out.AddPolygonFace(loop, uv);
         }
-
-        out.LinkTwins();
-        out.RecomputeNormals();
+        out.Finalize();
         return out;
     }
 };
 
-class CatmullClarkModifier : public MeshModifier {
+class CatmullClarkModifier : public ClonableModifier<CatmullClarkModifier> {
 public:
     int levels = 1;
 
     std::string Name() const override { return "Catmull-Clark Subdivision"; }
 
     HalfEdgeMesh Apply(const HalfEdgeMesh& input) const override {
-        if (!enabled || levels <= 0) return input;
-        HalfEdgeMesh current = input;
-        for (int step = 0; step < std::min(levels, 4); ++step) {
-            current = SubdivideOnce(current);
-        }
-        return current;
+        if (!enabled) return input;
+        HalfEdgeMesh m = input;
+        for (int i = 0; i < std::min(levels, 5); ++i) m = SubdivideOnce(m);
+        return m;
     }
 
 private:
     static HalfEdgeMesh SubdivideOnce(const HalfEdgeMesh& m) {
+        const auto& H = m.half_edges;
+        const size_t nv = m.vertices.size(), nf = m.faces.size();
         HalfEdgeMesh out;
-        int32_t num_v = static_cast<int32_t>(m.vertices.size());
-        int32_t num_f = static_cast<int32_t>(m.faces.size());
-        int32_t num_he = static_cast<int32_t>(m.half_edges.size());
+        std::vector<glm::vec3> centroid(nf);
+        for (size_t f = 0; f < nf; ++f) centroid[f] = m.GetFaceCentroid(static_cast<int32_t>(f));
 
-        std::vector<int32_t> face_pts(num_f, -1);
-        for (int32_t f = 0; f < num_f; ++f) {
-            face_pts[f] = out.AddVertex(m.GetFaceCentroid(f));
-        }
-
-        std::vector<int32_t> edge_pts(num_he, -1);
-        for (int32_t he = 0; he < num_he; ++he) {
-            if (edge_pts[he] >= 0) continue;
-            int32_t v0 = m.half_edges[m.half_edges[he].prev].vertex;
-            int32_t v1 = m.half_edges[he].vertex;
-            int32_t twin = m.half_edges[he].twin;
-            glm::vec3 ep;
-            if (twin >= 0) {
-                glm::vec3 f0 = out.vertices[face_pts[m.half_edges[he].face]].position;
-                glm::vec3 f1 = out.vertices[face_pts[m.half_edges[twin].face]].position;
-                ep = (m.vertices[v0].position + m.vertices[v1].position + f0 + f1) * 0.25f;
-            } else {
-                ep = (m.vertices[v0].position + m.vertices[v1].position) * 0.5f;
-            }
-            int32_t idx = out.AddVertex(ep);
-            edge_pts[he] = idx;
-            if (twin >= 0) edge_pts[twin] = idx;
-        }
-
-        std::vector<int32_t> vert_pts(num_v, -1);
-        for (int32_t v = 0; v < num_v; ++v) {
-            glm::vec3 P = m.vertices[v].position;
-            glm::vec3 F_sum(0.0f);
-            glm::vec3 R_sum(0.0f);
-            int n = 0;
-            for (int32_t he = 0; he < num_he; ++he) {
-                int32_t u = m.half_edges[m.half_edges[he].prev].vertex;
-                if (u == v) {
-                    int32_t w = m.half_edges[he].vertex;
-                    F_sum += out.vertices[face_pts[m.half_edges[he].face]].position;
-                    R_sum += (P + m.vertices[w].position) * 0.5f;
-                    n++;
-                }
-            }
-            if (n >= 3) {
-                glm::vec3 F = F_sum / static_cast<float>(n);
-                glm::vec3 R = R_sum / static_cast<float>(n);
-                glm::vec3 new_p = (F + 2.0f * R + (static_cast<float>(n) - 3.0f) * P) / static_cast<float>(n);
-                vert_pts[v] = out.AddVertex(new_p, m.vertices[v].uv);
-            } else {
-                vert_pts[v] = out.AddVertex(P, m.vertices[v].uv);
+        std::vector<glm::vec3> face_sum(nv, glm::vec3(0.0f)), edge_sum(nv, glm::vec3(0.0f)), rim_sum(nv, glm::vec3(0.0f));
+        std::vector<int> valence(nv, 0), rim(nv, 0);
+        for (int32_t h = 0; h < static_cast<int32_t>(H.size()); ++h) {
+            const int32_t a = m.Origin(h), b = H[h].vertex;
+            face_sum[a] += centroid[H[h].face];
+            edge_sum[a] += 0.5f * (m.vertices[a].position + m.vertices[b].position);
+            ++valence[a];
+            if (H[h].twin < 0) {
+                rim_sum[a] += m.vertices[b].position;
+                rim_sum[b] += m.vertices[a].position;
+                ++rim[a];
+                ++rim[b];
             }
         }
-
-        for (int32_t f = 0; f < num_f; ++f) {
-            int32_t start = m.faces[f].half_edge;
-            int32_t curr = start;
-            do {
-                int32_t prev_he = m.half_edges[curr].prev;
-                int32_t v_orig = m.half_edges[prev_he].vertex;
-                out.AddPolygonFace({
-                    vert_pts[v_orig],
-                    edge_pts[curr],
-                    face_pts[f],
-                    edge_pts[prev_he]
-                });
-                curr = m.half_edges[curr].next;
-            } while (curr != start);
+        for (size_t v = 0; v < nv; ++v) {
+            glm::vec3 p = m.vertices[v].position;
+            if (rim[v] == 2) p = 0.75f * p + 0.125f * rim_sum[v];           // boundary follows a cubic B-spline
+            else if (rim[v] == 0 && valence[v] >= 3) {
+                const float n = static_cast<float>(valence[v]);
+                p = (face_sum[v] / n + 2.0f * edge_sum[v] / n + (n - 3.0f) * p) / n;
+            }
+            out.AddVertex(p, m.vertices[v].atomic_number);
         }
+        std::vector<int32_t> face_pt(nf), edge_pt(H.size(), -1);
+        for (size_t f = 0; f < nf; ++f) face_pt[f] = out.AddVertex(centroid[f]);
+        for (int32_t h = 0; h < static_cast<int32_t>(H.size()); ++h) {
+            if (edge_pt[h] >= 0) continue;
+            const int32_t t = H[h].twin;
+            const glm::vec3 ends = m.vertices[m.Origin(h)].position + m.vertices[H[h].vertex].position;
+            edge_pt[h] = out.AddVertex(t >= 0 ? 0.25f * (ends + centroid[H[h].face] + centroid[H[t].face]) : 0.5f * ends);
+            if (t >= 0) edge_pt[t] = edge_pt[h];
+        }
+        for (int32_t f = 0; f < static_cast<int32_t>(nf); ++f) {
+            glm::vec2 mid(0.0f);
+            const auto hs = m.GetFaceHalfEdges(f);
+            for (int32_t h : hs) mid += H[h].uv;
+            mid /= static_cast<float>(hs.size());
+            for (int32_t h : hs) {
+                const int32_t prev = H[h].prev;
+                out.AddPolygonFace({m.Origin(h), edge_pt[h], face_pt[f], edge_pt[prev]},
+                                   {H[h].uv, 0.5f * (H[h].uv + H[H[h].next].uv), mid, 0.5f * (H[h].uv + H[prev].uv)});
+            }
+        }
+        out.Finalize();
+        return out;
+    }
+};
 
-        out.LinkTwins();
-        out.RecomputeNormals();
+class FairModifier : public ClonableModifier<FairModifier> {
+public:
+    FairSettings settings;
+    std::string Name() const override { return "Laplacian Fairing"; }
+    HalfEdgeMesh Apply(const HalfEdgeMesh& input) const override {
+        if (!enabled) return input;
+        HalfEdgeMesh out = input;
+        return FairImplicit(out, settings) ? out : input;
+    }
+};
+
+// Place last: modifiers that add faces after an unwrap can only stretch the UVs they were given.
+class UnwrapModifier : public ClonableModifier<UnwrapModifier> {
+public:
+    std::string Name() const override { return "UV Unwrap (harmonic)"; }
+    HalfEdgeMesh Apply(const HalfEdgeMesh& input) const override {
+        if (!enabled) return input;
+        HalfEdgeMesh out = input;
+        UnwrapHarmonic(out);  // leaves the UVs alone if it fails
         return out;
     }
 };
 
 class ModifierStack {
 public:
-    std::vector<std::shared_ptr<MeshModifier>> modifiers;
+    std::vector<std::unique_ptr<MeshModifier>> modifiers;
+
+    ModifierStack() = default;
+    ModifierStack(ModifierStack&&) = default;
+    ModifierStack& operator=(ModifierStack&&) = default;
+    ModifierStack(const ModifierStack& o) { for (const auto& m : o.modifiers) modifiers.push_back(m->Clone()); }
+    ModifierStack& operator=(const ModifierStack& o) {
+        ModifierStack copy(o);
+        modifiers.swap(copy.modifiers);
+        return *this;
+    }
 
     HalfEdgeMesh Evaluate(const HalfEdgeMesh& base) const {
         HalfEdgeMesh current = base;
-        for (const auto& mod : modifiers) {
-            if (mod && mod->enabled) {
-                current = mod->Apply(current);
-            }
-        }
+        for (const auto& mod : modifiers) if (mod->enabled) current = mod->Apply(current);
         return current;
     }
 };

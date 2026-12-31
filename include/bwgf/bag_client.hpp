@@ -1,59 +1,65 @@
 #pragma once
+// Client for the BriansAssetGenerator server (bag-server, http://127.0.0.1:8420 by default).
 #include "bwgf/glb_bridge.hpp"
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
-#include <fstream>
-#include <string>
+#include <filesystem>
+#include <random>
 
 namespace bwgf {
 
 class BagServerClient {
 public:
-    static bool GenerateAndImport(const std::string& server_url,
-                                  const std::string& prompt,
-                                  const std::string& out_glb_path,
-                                  HalfEdgeMesh& out_mesh,
-                                  std::string& status_out) {
-        std::string safe_prompt = prompt;
-        for (char& c : safe_prompt) {
-            if (c == '"' || c == '\\' || c == '\'' || c == '`' || c == '$') c = ' ';
-        }
+    static constexpr const char* kDefaultUrl = "http://127.0.0.1:8420";
 
-        std::string resp_file = ".bag_response.json";
-        std::string cmd = "curl -s -X POST \"" + server_url + "/generate\" "
-                          "-H \"Content-Type: application/json\" "
-                          "-d '{\"prompt\":\"" + safe_prompt + "\",\"export_format\":\"glb\",\"output_path\":\"" + out_glb_path + "\"}' "
-                          "-o " + resp_file;
+    // Blocks until the server finishes. The prompt travels in a file, never on the command line.
+    static bool GenerateAndImport(const std::string& server_url, const std::string& prompt,
+                                  const std::string& out_glb_path, HalfEdgeMesh& out_mesh, std::string& status) {
+        namespace fs = std::filesystem;
+        if (!IsPlainHttpUrl(server_url)) { status = "Server address must look like http://host:port"; return false; }
+        std::error_code ec;
+        const fs::path dir = fs::temp_directory_path(ec) / ("bwgf_bag_" + std::to_string(std::random_device{}()));
+        if (ec || !fs::create_directory(dir, ec)) { status = "Cannot create a temporary folder"; return false; }
+        struct Cleanup { fs::path p; ~Cleanup() { std::error_code e; fs::remove_all(p, e); } } cleanup{dir};
+        const std::string req = (dir / "request.json").string(), rep = (dir / "reply.json").string();
+        // Absolute, because the server resolves a relative path against its own folder.
+        const std::string target = fs::absolute(out_glb_path, ec).string();
+        const std::string body = "{\"prompt\":" + Json::Quote(prompt) + ",\"output_path\":" + Json::Quote(target) + "}";
+        try { WriteFileBytes(req, {body.begin(), body.end()}); }
+        catch (const std::exception& e) { status = e.what(); return false; }
 
-        int rc = std::system(cmd.c_str());
-        if (rc != 0) {
-            status_out = "Error: curl failed to reach bag-server at " + server_url;
+        const std::string cmd = "curl -s --connect-timeout 5 --max-time 1800 -H \"Content-Type: application/json\""
+                                " --data-binary \"@" + req + "\" -o \"" + rep + "\" \"" + server_url + "/generate\"";
+        if (std::system(cmd.c_str()) != 0) {
+            status = "Cannot reach bag-server at " + server_url + " (start it with: bag-server)";
             return false;
         }
-
-        std::ifstream in(resp_file);
-        std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        in.close();
-        std::remove(resp_file.c_str());
-
-        // Check if server returned a custom glb_path in JSON, otherwise use out_glb_path
-        std::string resolved_glb = out_glb_path;
-        size_t key_pos = body.find("\"glb_path\"");
-        if (key_pos != std::string::npos) {
-            size_t q1 = body.find('"', key_pos + 10);
-            size_t q2 = (q1 != std::string::npos) ? body.find('"', q1 + 1) : std::string::npos;
-            if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1 + 1) {
-                resolved_glb = body.substr(q1 + 1, q2 - q1 - 1);
+        try {
+            const auto bytes = ReadFileBytes(rep);
+            const Json reply = Json::Parse({bytes.begin(), bytes.end()});
+            if (!reply.Has("glb_path")) {
+                status = "bag-server error: " + (reply["detail"].string.empty() ? "no model was returned" : reply["detail"].string);
+                return false;
             }
-        }
-
-        if (GLBBridge::ImportGLB(resolved_glb, out_mesh)) {
-            status_out = "Generated & imported from bag-server: " + resolved_glb;
+            const std::string glb = reply["glb_path"].string;
+            std::string error;
+            if (!GLBBridge::ImportGLB(glb, out_mesh, &error)) { status = "bag-server replied, but: " + error; return false; }
+            status = "Generated " + glb;
             return true;
+        } catch (const std::exception& e) {
+            status = std::string("Unexpected reply from bag-server: ") + e.what();
+            return false;
         }
+    }
 
-        status_out = "bag-server responded, but could not load GLB at: " + resolved_glb;
-        return false;
+    static bool IsPlainHttpUrl(const std::string& url) {
+        const size_t skip = url.rfind("http://", 0) == 0 ? 7 : url.rfind("https://", 0) == 0 ? 8 : 0;
+        if (!skip || url.size() == skip) return false;
+        for (const char c : url.substr(skip)) {
+            if (!std::isalnum(static_cast<unsigned char>(c)) && std::string(".:/_-[]").find(c) == std::string::npos) return false;
+        }
+        return true;
     }
 };
 
