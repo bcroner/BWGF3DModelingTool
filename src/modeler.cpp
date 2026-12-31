@@ -39,6 +39,7 @@ struct App {
     ShadeMode shade = ShadeMode::Smooth;
     ImGuizmo::OPERATION gizmo = ImGuizmo::TRANSLATE;
     bool wireframe = true;
+    bool textured = true;
     bool show_uv = false;
     bool uncommitted = false;   // edits since the last undo step
     bool stale = true;          // `shown` and `drawable` need rebuilding
@@ -77,7 +78,7 @@ struct App {
         if (LoadMesh(file, m, &error)) {
             const std::string note = "Opened " + file;
             Reset(std::move(m), note);
-            // GLB materials and textures are not kept, so never default to overwriting the original.
+            // GLB skeletons and animation are not kept, so never default to overwriting the original.
             const bool glb = LowerExtension(file) == "glb";
             const std::string save_as = glb ? file.substr(0, file.size() - 4) + "_edited.glb" : file;
             std::snprintf(path, sizeof path, "%s", save_as.c_str());
@@ -86,7 +87,9 @@ struct App {
 
     void Save() {
         std::string error;
-        status = SaveMesh(doc.Baked(), path, &error) ? std::string("Saved ") + path : "Could not save: " + error;
+        const HalfEdgeMesh baked = doc.Baked();
+        status = SaveMesh(baked, path, &error) ? std::string("Saved ") + path : "Could not save: " + error;
+        if (error.empty() && baked.materials && LowerExtension(path) != "glb") status += " (without materials; use .glb to keep them)";
     }
 
     void StepHistory(bool undo) {
@@ -307,6 +310,11 @@ void DrawToolsPanel(App& a, ImVec2 size) {
             a.Edited();
         }
     }
+    if (a.doc.base.materials && ImGui::Button("Remove materials", {-1, 0})) {
+        a.doc.base.RemoveMaterials();
+        a.status = "Removed materials";
+        a.Edited();
+    }
     ImGui::Checkbox("Show UV layout", &a.show_uv);
 
     ImGui::SeparatorText("View");
@@ -314,8 +322,8 @@ void DrawToolsPanel(App& a, ImVec2 size) {
     const char* shades[] = {"Smooth", "Flat", "Mean curvature", "Gaussian curvature"};
     if (ImGui::Combo("Shading", &shade, shades, 4)) { a.shade = static_cast<ShadeMode>(shade); a.stale = true; }
     ImGui::Checkbox("Wireframe", &a.wireframe);
-    ImGui::SameLine();
-    if (ImGui::Button("Frame model (F)")) { const auto [l, h] = a.doc.Baked().Bounds(); a.camera.Frame(l, h); }
+    if (a.shown.materials) { ImGui::SameLine(); ImGui::Checkbox("Materials", &a.textured); }
+    if (ImGui::Button("Frame model (F)", {-1, 0})) { const auto [l, h] = a.doc.Baked().Bounds(); a.camera.Frame(l, h); }
 
     ImGui::SeparatorText("Generate (BriansAssetGenerator)");
     ImGui::InputText("Server", a.bag_url, sizeof a.bag_url);
@@ -554,7 +562,7 @@ int main(int argc, char** argv) {
         BeginViewport(fb_w, fb_h, view, proj, unit);
         glPushMatrix();
         glMultMatrixf(glm::value_ptr(app.doc.transform));
-        app.drawable.Draw(app.wireframe);
+        app.drawable.Draw(app.wireframe, app.textured);
         if (app.sculpt.enabled) { if (app.hover.face >= 0) DrawBrushRing(app.hover.position, app.hover.normal, app.sculpt.radius); }
         else DrawSelection(app.doc.base, app.select, app.selected);
         glPopMatrix();

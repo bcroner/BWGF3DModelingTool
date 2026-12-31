@@ -55,11 +55,11 @@ public:
             auto uv = half.GetFaceUVs(f);
             // A face lying in the mirror plane would become an internal double wall.
             if (std::all_of(loop.begin(), loop.end(), [&](int32_t v) { return twin_of[v] == v; })) continue;
-            out.AddPolygonFace(loop, uv);
+            out.AddPolygonFace(loop, uv, half.faces[f].material);
             for (auto& v : loop) v = twin_of[v];
             std::reverse(loop.begin(), loop.end());
             std::reverse(uv.begin(), uv.end());
-            out.AddPolygonFace(loop, uv);
+            out.AddPolygonFace(loop, uv, half.faces[f].material);
         }
         out.RemoveUnusedVertices();
         out.Finalize();
@@ -93,7 +93,7 @@ private:
                     keep_uv.push_back(glm::mix(uv[i], uv[j], a / (a - b)));
                 }
             }
-            out.AddPolygonFace(keep, keep_uv);
+            out.AddPolygonFace(keep, keep_uv, m.faces[f].material);
         }
         out.RemoveUnusedVertices();
         return out;
@@ -124,12 +124,13 @@ public:
                 input.vertices[v].atomic_number));
         }
         for (int32_t f = 0; f < static_cast<int32_t>(input.faces.size()); ++f) {
-            if (f == target_face) out.AddPolygonFace(cap, uv);
-            else out.AddPolygonFace(input.GetFaceVertices(f), input.GetFaceUVs(f));
+            if (f == target_face) out.AddPolygonFace(cap, uv, input.faces[f].material);
+            else out.AddPolygonFace(input.GetFaceVertices(f), input.GetFaceUVs(f), input.faces[f].material);
         }
         for (size_t i = 0; i < base.size(); ++i) {
             const size_t j = (i + 1) % base.size();
-            out.AddPolygonFace({base[i], base[j], cap[j], cap[i]}, {uv[i], uv[j], uv[j], uv[i]});
+            out.AddPolygonFace({base[i], base[j], cap[j], cap[i]}, {uv[i], uv[j], uv[j], uv[i]},
+                               input.faces[target_face].material);
         }
         out.Finalize();
         return out;
@@ -147,7 +148,9 @@ public:
         const float t = std::clamp(width, 0.01f, 0.45f);
         const auto& H = input.half_edges;
         HalfEdgeMesh out;
+        out.materials = input.materials;
         std::vector<int32_t> corner(H.size(), -1);  // half-edge -> inset vertex at its origin
+        std::vector<glm::vec2> inset_uv(H.size());
 
         // Each face shrinks away from its interior edges; open boundary edges stay where they are.
         for (int32_t f = 0; f < static_cast<int32_t>(input.faces.size()); ++f) {
@@ -162,16 +165,19 @@ public:
                                     + along_prev * (input.vertices[input.Origin(prev)].position - o.position);
                 corner[h] = out.AddVertex(p, o.atomic_number);
                 loop.push_back(corner[h]);
-                uv.push_back(H[h].uv + along_next * (H[H[h].next].uv - H[h].uv) + along_prev * (H[prev].uv - H[h].uv));
+                inset_uv[h] = H[h].uv + along_next * (H[H[h].next].uv - H[h].uv) + along_prev * (H[prev].uv - H[h].uv);
+                uv.push_back(inset_uv[h]);
             }
-            out.AddPolygonFace(loop, uv);
+            out.AddPolygonFace(loop, uv, input.faces[f].material);
         }
-        // One strip per interior edge.
+        // One strip per interior edge. Across a UV seam it stays in this face's part of the texture.
+        auto across = [&](int32_t from, int32_t to) { return H[from].uv == H[to].uv ? inset_uv[to] : H[from].uv; };
         for (int32_t h = 0; h < static_cast<int32_t>(H.size()); ++h) {
             const int32_t w = H[h].twin;
             if (w <= h) continue;
             const int32_t hn = H[h].next, wn = H[w].next;
-            out.AddPolygonFace({corner[hn], corner[h], corner[wn], corner[w]}, {H[hn].uv, H[h].uv, H[wn].uv, H[w].uv});
+            out.AddPolygonFace({corner[hn], corner[h], corner[wn], corner[w]}, {inset_uv[hn], inset_uv[h], across(h, wn), across(hn, w)},
+                               input.faces[H[h].face].material);
         }
         // One cap per fan of faces around each original vertex.
         std::vector<char> done(H.size(), 0);
@@ -188,10 +194,10 @@ public:
             do {
                 done[h] = 1;
                 loop.push_back(corner[h]);
-                uv.push_back(H[h].uv);
+                uv.push_back(across(start, h));
                 h = H[H[h].prev].twin;
             } while (h >= 0 && h != start);
-            out.AddPolygonFace(loop, uv);
+            out.AddPolygonFace(loop, uv, input.faces[H[start].face].material);
         }
         out.Finalize();
         return out;
@@ -216,6 +222,7 @@ private:
         const auto& H = m.half_edges;
         const size_t nv = m.vertices.size(), nf = m.faces.size();
         HalfEdgeMesh out;
+        out.materials = m.materials;
         std::vector<glm::vec3> centroid(nf);
         for (size_t f = 0; f < nf; ++f) centroid[f] = m.GetFaceCentroid(static_cast<int32_t>(f));
 
@@ -259,7 +266,8 @@ private:
             for (int32_t h : hs) {
                 const int32_t prev = H[h].prev;
                 out.AddPolygonFace({m.Origin(h), edge_pt[h], face_pt[f], edge_pt[prev]},
-                                   {H[h].uv, 0.5f * (H[h].uv + H[H[h].next].uv), mid, 0.5f * (H[h].uv + H[prev].uv)});
+                                   {H[h].uv, 0.5f * (H[h].uv + H[H[h].next].uv), mid, 0.5f * (H[h].uv + H[prev].uv)},
+                                   m.faces[f].material);
             }
         }
         out.Finalize();
@@ -285,7 +293,7 @@ public:
     HalfEdgeMesh Apply(const HalfEdgeMesh& input) const override {
         if (!enabled) return input;
         HalfEdgeMesh out = input;
-        UnwrapHarmonic(out);  // leaves the UVs alone if it fails
+        UnwrapHarmonic(out);  // leaves the UVs alone if it cannot run
         return out;
     }
 };

@@ -247,6 +247,11 @@ static void TestFiles() {
             if (std::string(ext) == "bdb") CHECK(b.vertices[1].atomic_number == 48 && b.vertices[0].atomic_number == 0);
         }
     }
+    {
+        HalfEdgeMesh b;
+        const std::string p = dir + "/mod\xc3\xa8le \xe6\xa8\xa1\xe5\x9e\x8b.bdb";  // UTF-8 name with spaces
+        CHECK(SaveMesh(HalfEdgeMesh::CreateBox(), p) && LoadMesh(p, b) && b.faces.size() == 6);
+    }
     // The header layout the sibling projects read.
     const auto tet = BriansDBBridge::Encode(Tetrahedron());
     CHECK(tet.size() == 44 + 4 * 12 + 4 * 12 + 6 * 12);
@@ -280,6 +285,92 @@ static void TestFiles() {
     CHECK(!LoadMesh(dir + "/missing.bdb", keep, &error) && !error.empty() && keep.faces.size() == 6);
     CHECK(!SaveMesh(box, dir + "/model.xyz", &error));
     std::filesystem::remove_all(dir);
+}
+
+static HalfEdgeMesh TexturedBox() {
+    auto set = std::make_shared<MaterialSet>();
+    set->materials = Json::Parse(R"([{"name":"wood","pbrMetallicRoughness":{"baseColorTexture":{"index":0},"roughnessFactor":0.65},
+        "normalTexture":{"index":1,"scale":0.5}},{"name":"steel \"A\"","pbrMetallicRoughness":{"baseColorFactor":[0.1,0.2,0.3,1]}}])");
+    set->textures = Json::Parse(R"([{"source":0,"sampler":0},{"source":1}])");
+    set->samplers = Json::Parse(R"([{"magFilter":9729}])");
+    set->images = Json::Parse(R"([{"mimeType":"image/png"},{"mimeType":"image/jpeg"}])");
+    set->image_bytes = {{1, 2, 3, 4, 5}, {9, 8, 7}};
+    HalfEdgeMesh m = HalfEdgeMesh::CreateBox();
+    UnwrapHarmonic(m);
+    m.materials = set;
+    for (int f = 0; f < 6; ++f) m.faces[f].material = f < 2 ? 0 : f < 5 ? 1 : -1;
+    return m;
+}
+
+static void TestMaterials() {
+    const auto box = TexturedBox();
+    auto counts = [](const HalfEdgeMesh& m) {
+        std::array<int, 3> n{};
+        for (const auto& f : m.faces) ++n[f.material + 1];
+        return n;
+    };
+    const auto back = GLBBridge::Decode(GLBBridge::Encode(box));
+    CHECK(back.materials && counts(back) == (std::array<int, 3>{2, 4, 6}));
+    CHECK(back.materials->materials.Dump() == box.materials->materials.Dump());
+    CHECK(back.materials->textures.Dump() == box.materials->textures.Dump());
+    CHECK(back.materials->samplers.Dump() == box.materials->samplers.Dump());
+    CHECK(back.materials->images.Dump() == box.materials->images.Dump());
+    CHECK(back.materials->image_bytes == box.materials->image_bytes);  // image files are untouched
+    CHECK(back.materials->BaseColorImage(0) == 0 && back.materials->BaseColorImage(1) == -1);
+
+    // Every modifier hands materials on; none invents or loses one.
+    std::vector<std::unique_ptr<MeshModifier>> mods;
+    mods.push_back(std::make_unique<MirrorModifier>());
+    mods.push_back(std::make_unique<BevelEdgeModifier>());
+    mods.push_back(std::make_unique<CatmullClarkModifier>());
+    mods.push_back(std::make_unique<FairModifier>());
+    mods.push_back(std::make_unique<ExtrudeFaceModifier>());
+    mods.push_back(std::make_unique<UnwrapModifier>());
+    for (const auto& mod : mods) {
+        const auto out = mod->Apply(box);
+        const auto n = counts(out);
+        CHECK(out.materials == box.materials && n[0] > 0 && n[1] > 0 && n[2] > 0);
+    }
+    CHECK(counts(CatmullClarkModifier().Apply(box)) == (std::array<int, 3>{4, 8, 12}));
+    auto edited = box;
+    edited.FlipOrientation();
+    edited.WeldCoincident();
+    edited.DeleteFace(5);
+    CHECK(edited.materials == box.materials && counts(edited) == (std::array<int, 3>{0, 2, 3}));
+
+    // Bevelling a box whose six faces each use a small, separate patch of texture must not sample between patches.
+    auto patches = HalfEdgeMesh::CreateBox();
+    for (int f = 0; f < 6; ++f) {
+        const glm::vec2 q[4] = {{0, 0}, {0.1f, 0}, {0.1f, 0.1f}, {0, 0.1f}};
+        const auto hs = patches.GetFaceHalfEdges(f);
+        for (int k = 0; k < 4; ++k) patches.half_edges[hs[k]].uv = q[k] + glm::vec2(0.15f * f, 0.3f);
+    }
+    const auto bevelled = BevelEdgeModifier().Apply(patches);
+    for (int f = 0; f < int(bevelled.faces.size()); ++f) {
+        float lo = 1, hi = 0;
+        for (const auto& t : bevelled.GetFaceUVs(f)) { lo = std::min(lo, t.x); hi = std::max(hi, t.x); }
+        CHECK(hi - lo < 0.1001f);
+    }
+
+    // New UVs would scramble a texture, so unwrapping refuses until the materials are removed.
+    const glm::vec2 before = edited.half_edges[5].uv;
+    CHECK(!UnwrapHarmonic(edited).ok && edited.half_edges[5].uv == before);
+    edited.RemoveMaterials();
+    CHECK(UnwrapHarmonic(edited).ok && !edited.materials);
+
+    const auto glb = GLBBridge::Encode(box);
+    for (size_t i = 0; i < glb.size(); ++i) for (int bit : {0, 6, 7}) {
+        auto bad = glb;
+        bad[i] ^= static_cast<uint8_t>(1 << bit);
+        try {
+            const auto m = GLBBridge::Decode(bad);
+            CHECK(m.Validate().empty());
+            if (m.materials) for (size_t k = 0; k < m.materials->materials.Size(); ++k) m.materials->BaseColorImage(k);
+            GLBBridge::Encode(m);
+        } catch (const std::runtime_error&) {}
+    }
+    const auto j = Json::Parse(R"({"a":[1,0.1,-3e-7,true,false,null,"q\"\n"],"b":{}})");
+    CHECK(Json::Parse(j.Dump()).Dump() == j.Dump() && j["a"][1].Num() == Json::Parse(j.Dump())["a"][1].Num());
 }
 
 static void TestJsonAndServer() {
@@ -351,6 +442,7 @@ int main() {
     TestSculpt();
     TestUnwrap();
     TestFiles();
+    TestMaterials();
     TestJsonAndServer();
     TestDocument();
     TestPicking();

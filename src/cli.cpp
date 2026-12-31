@@ -30,6 +30,7 @@ Steps run in the order given:
   --brush X Y Z R S      push out (S > 0) or in (S < 0) around a point, radius R
   --scale S              uniform scale
   --unwrap               harmonic UV unwrap
+  --strip-materials      remove materials and textures (needed before --unwrap on a textured model)
   --info                 print mesh statistics
   -o OUTPUT              save here; the extension picks the format
 )";
@@ -42,6 +43,7 @@ void PrintInfo(const HalfEdgeMesh& m) {
               << " | Euler characteristic " << m.EulerCharacteristic() << " | UVs " << (m.HasUVs() ? "yes" : "no")
               << "\narea " << m.SurfaceArea();
     if (m.IsClosed()) std::cout << " | volume " << m.Volume();
+    if (m.materials) std::cout << " | materials " << m.materials->materials.Size() << ", images " << m.materials->images.Size();
     std::cout << " | total angle defect / 2pi " << c.total_angle_defect / (2.0 * kPi)
               << "\nbounds [" << lo.x << ", " << lo.y << ", " << lo.z << "] .. [" << hi.x << ", " << hi.y << ", " << hi.z << "]\n";
 }
@@ -150,6 +152,8 @@ int Run(const std::vector<std::string>& a) {
             const auto r = UnwrapHarmonic(m);
             if (!r.ok) throw std::runtime_error("unwrap failed: " + r.message);
             std::cout << "unwrapped " << r.charts << " chart(s), " << r.seam_edges << " seam edges, " << r.flipped << " flipped triangles\n";
+        } else if (opt == "--strip-materials") {
+            m.RemoveMaterials();
         } else if (opt == "--info") {
             PrintInfo(m);
             reported = true;
@@ -157,7 +161,7 @@ int Run(const std::vector<std::string>& a) {
             const auto& path = next(opt);
             std::string error;
             if (!SaveMesh(m, path, &error)) throw std::runtime_error(error);
-            std::cout << "wrote " << path << '\n';
+            std::cout << "wrote " << path << (m.materials && LowerExtension(path) != "glb" ? " (without materials; use .glb to keep them)" : "") << '\n';
             reported = true;
         } else {
             throw std::runtime_error("unknown option '" + opt + "' (see --help)");

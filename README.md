@@ -14,6 +14,8 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
+On Windows, use Visual Studio 2022 or its Build Tools, and add `--config Release` to the build line and `-C Release` to the test line. The programs land in `build\Release`. Every CI run also attaches ready-to-run Windows programs for PCs (`windows-latest`) and ARM (`windows-11-arm`, including Parallels on a Mac).
+
 Add `-DBWGF_BUILD_GUI=OFF` to build only the command line and core. If you have a `build` folder from an earlier version, delete it first.
 
 ## The modeler
@@ -75,14 +77,17 @@ bwgf::SaveMesh(mesh, "part.bdb");
 
 | Format | Kept | Not kept |
 |---|---|---|
-| `.bdb` (BDB1, type `0x0044`) | Polygons, per-corner UVs, atomic numbers | |
-| `.glb` | Triangles, normals, UVs | Materials, textures, animation |
+| `.bdb` (BDB1, type `0x0044`) | Polygons, per-corner UVs, atomic numbers | Materials |
+| `.glb` | Triangles, normals, UVs, materials, textures | Skeletons, animation, vertex colors, extra UV sets |
 | `.obj` | Polygons, per-corner UVs | Materials, groups |
 
 The byte layout of BDB1 is documented in [`include/bwgf/bdb_bridge.hpp`](include/bwgf/bdb_bridge.hpp). This tool adds two optional sections, for corner UVs and polygons, after the data the other projects read, so their loaders ignore them.
 
+GLB materials and image files are kept exactly as loaded, through every modifier and sculpt stroke. The window shows base color; other maps are saved but not drawn.
+
 ## Limits
 
+- Unwrapping gives a model new UVs, which would scramble its textures, so remove its materials first.
 - Harmonic unwrapping never flips a triangle, but it does not preserve area: long, thin parts come out small in the UV layout.
 - Bevel works on every edge at once.
 - Sculpting does not add detail by itself. Use "Subdivide base mesh" first.
